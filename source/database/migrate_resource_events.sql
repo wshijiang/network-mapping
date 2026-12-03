@@ -94,6 +94,7 @@ BEGIN
         ['backup_job','backups','id',''],
         ['system_maintenance_state','maintenance','singleton',''],
         ['scan_task','maintenance','task_id',''],
+        ['scan_task_execution','maintenance','id',''],
         ['users','access','id','id'],
         ['runtime_configuration','preferences','namespace',''],
         ['statistics_instance','statistics_cache','instance_id',''],

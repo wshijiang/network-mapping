@@ -1373,6 +1373,92 @@ mod tests {
                 }
             }
         }
+        // A multi-execution task can keep the same parent aggregate while the
+        // maintenance execution counts change. Observe every count transition.
+        let held_execution: i32 = client.query_one("UPDATE scan_task_execution SET execution_status='running',maintenance_hold=TRUE WHERE task_id=$1 RETURNING id", &[&task]).await.unwrap().get(0);
+        client.execute("INSERT INTO scan_task_execution(task_id,execution_id,execution_status) VALUES($1,$2,'running')", &[&task,&Uuid::new_v4().to_string()]).await.unwrap();
+        let parent: serde_json::Value = client
+            .query_one("SELECT to_jsonb(t) FROM scan_task t WHERE id=$1", &[&task])
+            .await
+            .unwrap()
+            .get(0);
+        assert_eq!(
+            crate::system_maintenance::active_task_count(&pool)
+                .await
+                .unwrap(),
+            2
+        );
+        assert_eq!(
+            crate::system_maintenance::held_task_count(&pool)
+                .await
+                .unwrap(),
+            1
+        );
+        let mut notifications = events.sender.subscribe();
+        let barrier = Uuid::new_v4().to_string();
+        let payload = serde_json::json!({"resource":"test_barrier","key":barrier,"owner":null,"execution":null}).to_string();
+        client
+            .query_one("SELECT pg_notify('nm_resource_events',$1)", &[&payload])
+            .await
+            .unwrap();
+        loop {
+            let change = tokio::time::timeout(Duration::from_secs(2), notifications.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            if change.resource == "test_barrier" && change.key == barrier {
+                break;
+            }
+        }
+        for (sql, running, held) in [
+            (
+                "UPDATE scan_task_execution SET maintenance_hold=FALSE WHERE task_id=$1 AND id=$2",
+                2,
+                0,
+            ),
+            (
+                "UPDATE scan_task_execution SET execution_status='succeeded' WHERE task_id=$1 AND id=$2",
+                1,
+                0,
+            ),
+            (
+                "DELETE FROM scan_task_execution WHERE task_id=$1 AND id<>$2",
+                0,
+                0,
+            ),
+        ] {
+            client
+                .execute(sql, &[&task, &held_execution])
+                .await
+                .unwrap();
+            loop {
+                let change = tokio::time::timeout(Duration::from_secs(2), notifications.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                if change.resource == "maintenance" {
+                    break;
+                }
+            }
+            assert_eq!(
+                crate::system_maintenance::active_task_count(&pool)
+                    .await
+                    .unwrap(),
+                running
+            );
+            assert_eq!(
+                crate::system_maintenance::held_task_count(&pool)
+                    .await
+                    .unwrap(),
+                held
+            );
+            let unchanged: serde_json::Value = client
+                .query_one("SELECT to_jsonb(t) FROM scan_task t WHERE id=$1", &[&task])
+                .await
+                .unwrap()
+                .get(0);
+            assert_eq!(unchanged, parent);
+        }
         // No local maintenance state is installed in this worker: the read must use committed SQL.
         let maintenance: serde_json::Value = test::call_and_read_body_json(
             &app,
