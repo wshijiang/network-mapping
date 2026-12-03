@@ -22,6 +22,50 @@ use crate::{
 };
 
 const ROUTES: &[(&str, &str)] = &[
+    ("/api/data/system-data/events", "system_data"),
+    ("/api/dashboard/overview/events", "dashboard"),
+    ("/api/data/system-resource-history/events", "system_history"),
+    ("/api/data/database-size-history/events", "system_history"),
+    ("/api/scanner/list/events", "scanners"),
+    ("/api/scanner/{id}/events", "scanner_detail"),
+    (
+        "/api/scanner/{id}/diagnostic-jobs/events",
+        "scanner_diagnostics",
+    ),
+    (
+        "/api/scanner/{id}/latency-history/events",
+        "scanner_latency",
+    ),
+    ("/api/admin/backups/jobs/events", "backups"),
+    ("/api/admin/backups/summary/events", "backup_repository"),
+    ("/api/admin/system-maintenance/events", "maintenance"),
+    ("/api/access/events", "access"),
+    ("/api/system/preferences/events", "preferences"),
+    ("/api/analysis/statistics/cache/events", "statistics_cache"),
+    ("/api/product-rules/status/events", "product_rules"),
+    ("/api/syslog/status/events", "syslog_status"),
+    ("/api/syslog/backfill/events", "syslog_jobs"),
+    ("/api/intel/sources/events", "intel_sources"),
+    ("/api/intel/jobs/events", "intel_jobs"),
+    ("/api/intel/articles/events", "intel_articles"),
+    (
+        "/api/notifications/deliveries/events",
+        "notification_deliveries",
+    ),
+    (
+        "/api/notifications/deliveries/{id}/events",
+        "notification_deliveries",
+    ),
+    (
+        "/api/notifications/channels/{id}/feishu-binding/events",
+        "feishu_binding",
+    ),
+    ("/api/open-platform/overview/events", "platform_overview"),
+    ("/api/open-platform/jobs/events", "platform_jobs"),
+    (
+        "/api/open-platform/deliveries/events",
+        "platform_deliveries",
+    ),
     ("/api/data-import/tasks/events", "imports"),
     ("/api/data-export/tasks/events", "exports"),
     ("/api/federation/runs/events", "federation"),
@@ -47,6 +91,23 @@ const ROUTES: &[(&str, &str)] = &[
 /// Only registered event routes inherit the corresponding query's route policy.
 pub(crate) fn query_path(path: &str) -> Option<&str> {
     let base = path.strip_suffix("/events")?;
+    // Match only explicit registered templates; an arbitrary /events suffix grants nothing.
+    if ROUTES.iter().any(|(template, _)| {
+        let parts: Vec<_> = template.split('/').collect();
+        let actual: Vec<_> = path.split('/').collect();
+        parts.len() == actual.len()
+            && parts.iter().zip(actual).all(|(part, value)| {
+                if *part == "{id}" {
+                    Uuid::parse_str(value).is_ok()
+                } else {
+                    *part == value
+                }
+            })
+    }) && base != "/api/inbox"
+    {
+        return Some(base);
+    }
+
     if matches!(
         base,
         "/api/data-import/tasks"
@@ -101,6 +162,7 @@ pub(crate) struct ResourceEvents {
     sender: broadcast::Sender<Change>,
     online: Arc<AtomicBool>,
     connections: Arc<Mutex<HashMap<i32, usize>>>,
+    active: Arc<Mutex<HashMap<&'static str, usize>>>,
 }
 
 impl ResourceEvents {
@@ -109,6 +171,7 @@ impl ResourceEvents {
             sender: broadcast::channel(512).0,
             online: Arc::new(AtomicBool::new(false)),
             connections: Arc::default(),
+            active: Arc::default(),
         }
     }
 
@@ -124,6 +187,25 @@ impl ResourceEvents {
             user,
             connections: self.connections.clone(),
         })
+    }
+
+    fn active(&self, resource: &str) -> bool {
+        self.active
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(resource)
+            .copied()
+            .unwrap_or(0)
+            > 0
+    }
+
+    fn publish(&self, resource: &str, key: String) {
+        let _ = self.sender.send(Change {
+            resource: resource.into(),
+            key,
+            owner: None,
+            execution: None,
+        });
     }
 
     fn availability(&self, online: bool) {
@@ -150,6 +232,80 @@ impl Drop for Lease {
                 connections.remove(&self.user);
             }
         }
+    }
+}
+
+struct ActiveResource {
+    resource: &'static str,
+    active: Arc<Mutex<HashMap<&'static str, usize>>>,
+}
+impl Drop for ActiveResource {
+    fn drop(&mut self) {
+        let mut active = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(count) = active.get_mut(self.resource) {
+            *count -= 1;
+            if *count == 0 {
+                active.remove(self.resource);
+            }
+        }
+    }
+}
+
+/// Time-dependent presence has no database write when a heartbeat simply stops.
+/// One bounded shared sample detects transitions, only while a relevant view is open.
+pub(crate) async fn sample_presence(pool: Pool, events: ResourceEvents) {
+    let mut previous = HashMap::new();
+    let sql = format!(
+        "SELECT scanner_id, jsonb_build_array(last_seen_at >= NOW()-({})*INTERVAL '1 second', latency_measured_at >= NOW()-({})*INTERVAL '1 second', registration_token_expires_at > NOW()) FROM scanner_info WHERE deleted_at IS NULL",
+        crate::scanner_health::seconds_sql(),
+        crate::scanner_health::latency_stale_seconds_sql()
+    );
+    loop {
+        if ["scanners", "scanner_detail", "dashboard"]
+            .iter()
+            .any(|r| events.active(r))
+        {
+            if let Ok(client) = pool.get().await {
+                if let Ok(rows) = client.query(&sql, &[]).await {
+                    let next: HashMap<String, serde_json::Value> = rows
+                        .into_iter()
+                        .map(|row| (row.get(0), row.get(1)))
+                        .collect();
+                    for (key, value) in &next {
+                        if previous.get(key) != Some(value) {
+                            for resource in ["scanners", "scanner_detail", "dashboard"] {
+                                events.publish(resource, key.clone());
+                            }
+                        }
+                    }
+                    previous = next;
+                }
+            }
+        } else {
+            previous.clear();
+        }
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    }
+}
+
+/// pgBackRest may run through systemd outside this process/database. Sample once
+/// per instance with observers, compare the result, and publish only actual changes.
+pub(crate) async fn sample_backup(
+    manager: web::Data<crate::backup::BackupManager>,
+    events: ResourceEvents,
+) {
+    let mut previous = None;
+    loop {
+        if events.active("backup_repository") {
+            let current = (manager.info().await, manager.operation_running());
+            if previous.as_ref() != Some(&current) {
+                events.publish("backup_repository", String::new());
+                previous = Some(current);
+            }
+        } else {
+            previous = None;
+        }
+        tokio::time::sleep(Duration::from_secs(10)).await;
     }
 }
 
@@ -228,7 +384,10 @@ impl Scope {
             return false;
         }
         match self.resource {
-            "inbox" | "discovery" => change.owner == Some(user.id),
+            "inbox" | "discovery" | "access" => change.owner == Some(user.id),
+            "dashboard" => {
+                change.owner.is_none() || user.role == 1 || change.owner == Some(user.id)
+            }
             "exports" | "tasks" | "monitor_rules" | "monitor_runs" => {
                 user.role == 1 || change.owner == Some(user.id)
             }
@@ -244,6 +403,41 @@ impl Scope {
     ) -> Result<bool, ()> {
         if matches!(self.resource, "imports" | "federation" | "discovery") && user.role != 1 {
             return Ok(false);
+        }
+        if matches!(
+            self.resource,
+            "system_data"
+                | "system_history"
+                | "scanner_detail"
+                | "scanner_diagnostics"
+                | "scanner_latency"
+                | "backups"
+                | "backup_repository"
+                | "maintenance"
+                | "statistics_cache"
+                | "product_rules"
+                | "syslog_status"
+                | "syslog_jobs"
+                | "intel_sources"
+                | "intel_jobs"
+                | "intel_articles"
+                | "notification_deliveries"
+                | "feishu_binding"
+        ) && user.role != 1
+        {
+            return Ok(false);
+        }
+        if self.resource.starts_with("platform_") {
+            let role = crate::open_api::console::console_role(pool, user)
+                .await
+                .map_err(|_| ())?;
+            return Ok(matches!(role.as_str(), "admin" | "operator" | "auditor") || key.is_none());
+        }
+        if !matches!(
+            self.resource,
+            "tasks" | "reports" | "monitor_rules" | "monitor_runs" | "federation" | "discovery"
+        ) {
+            return Ok(true);
         }
         let key = key.or(self.key.as_deref());
         let Some(key) = key else {
@@ -299,9 +493,13 @@ struct StreamState {
     query_path: String,
     heartbeat: tokio::time::Interval,
     next_change: tokio::time::Instant,
+    snapshot: Option<tokio::sync::watch::Receiver<Option<crate::system_resources::SystemResource>>>,
+    systems: Option<web::Data<crate::system_resources::Systems>>,
+    snapshot_pending: bool,
     ready: bool,
     done: bool,
     _lease: Lease,
+    _active: ActiveResource,
 }
 
 async fn observe(
@@ -311,9 +509,14 @@ async fn observe(
     user: UserBaseI,
     session: UserSession,
     options: web::Query<Options>,
+    cache: Option<web::Data<crate::system_resource_cache::SystemResourceCache>>,
+    systems: Option<web::Data<crate::system_resources::Systems>>,
 ) -> HttpResponse {
     let template = req.match_pattern().unwrap_or_default();
-    let Some((_, resource)) = ROUTES.iter().find(|(path, _)| *path == template) else {
+    let Some((_, resource)) = ROUTES
+        .iter()
+        .find(|(path, _)| registered_path(path) == template)
+    else {
         return HttpResponse::NotFound().finish();
     };
     let key = match req.match_info().get("id") {
@@ -338,7 +541,7 @@ async fn observe(
         Ok(false) => return HttpResponse::Forbidden().finish(),
         Err(()) => return HttpResponse::ServiceUnavailable().finish(),
     }
-    if !events.online.load(Ordering::Acquire) {
+    if *resource != "system_data" && !events.online.load(Ordering::Acquire) {
         return HttpResponse::ServiceUnavailable().finish();
     }
     let Some(lease) = events.lease(user.id) else {
@@ -346,7 +549,29 @@ async fn observe(
             .insert_header(("Retry-After", "30"))
             .finish();
     };
+    let snapshot = if *resource == "system_data" {
+        let (Some(cache), Some(_)) = (&cache, &systems) else {
+            return HttpResponse::ServiceUnavailable().finish();
+        };
+        Some(cache.subscribe())
+    } else {
+        None
+    };
+    *events
+        .active
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .entry(resource)
+        .or_default() += 1;
+    let active = ActiveResource {
+        resource,
+        active: events.active.clone(),
+    };
     let state = StreamState {
+        _active: active,
+        snapshot_pending: snapshot.is_some(),
+        snapshot,
+        systems,
         events,
         receiver,
         pool,
@@ -372,6 +597,25 @@ async fn observe(
             return Some((Ok::<_, actix_web::Error>(frame("ready")), state));
         }
         loop {
+            if state.snapshot_pending {
+                state.snapshot_pending = false;
+                if let (Some(snapshot), Some(systems)) = (&mut state.snapshot, &state.systems) {
+                    let status_item: Vec<_> =
+                        snapshot.borrow_and_update().clone().into_iter().collect();
+                    let value = crate::system_resources::SystemStatusJson {
+                        total_c: status_item.len() as i32,
+                        status_item,
+                        system_info: crate::system_resources::SystemDetails::new(systems.get_ref()),
+                    };
+                    let json = serde_json::to_string(&value).unwrap_or_else(|_| "{}".into());
+                    return Some((
+                        Ok(web::Bytes::from(format!(
+                            "event: snapshot\ndata: {json}\n\n"
+                        ))),
+                        state,
+                    ));
+                }
+            }
             tokio::select! {
                 biased;
                 _ = state.heartbeat.tick() => {
@@ -391,6 +635,15 @@ async fn observe(
                     state.done = name != "heartbeat";
                     return Some((Ok(frame(name)),state));
                 }
+                changed = async {
+                    match &mut state.snapshot {
+                        Some(receiver) => receiver.changed().await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    if changed.is_err() {state.done=true; return Some((Ok(frame("unavailable")),state));}
+                    state.snapshot_pending = true;
+                }
                 change = state.receiver.recv() => {
                     let change = match change {
                         Ok(change) => change,
@@ -398,10 +651,17 @@ async fn observe(
                         Err(broadcast::error::RecvError::Closed) => {state.done=true; return Some((Ok(frame("unavailable")),state));},
                     };
                     if change.resource == "*" {
+                        if state.snapshot.is_some() { continue; }
                         let name = if state.events.online.load(Ordering::Acquire) { "resync_required" } else { state.done=true; "unavailable" };
                         return Some((Ok(frame(name)),state));
                     }
                     if !state.scope.matches(&change, &state.user) { continue; }
+                    if state.scope.resource.starts_with("platform_") && change.owner != Some(state.user.id) {
+                        match state.scope.permitted(&state.pool, &state.user, Some(&change.key)).await {
+                            Ok(true) => {}, Ok(false) => continue,
+                            Err(()) => {state.done=true; return Some((Ok(frame("unavailable")),state));}
+                        }
+                    }
                     // A report collection must not reveal unpublished/unsubscribed reports.
                     if state.scope.resource == "reports" && state.user.role != 1 {
                         match state.scope.permitted(&state.pool, &state.user, Some(&change.key)).await {
@@ -437,9 +697,19 @@ async fn observe(
         .streaming(stream)
 }
 
+fn registered_path(path: &str) -> String {
+    // Scanner ingestion reserves /api/scanner/diagnostics/events (POST).
+    // Constrain IDs at resource matching time so a GET-only stream cannot shadow it.
+    if path.starts_with("/api/scanner/{id}/") {
+        path.replace("{id}", "{id:[0-9a-fA-F-]{36}}")
+    } else {
+        path.into()
+    }
+}
+
 pub(crate) fn configure(cfg: &mut web::ServiceConfig) {
     for (path, _) in ROUTES {
-        cfg.route(path, web::get().to(observe));
+        cfg.route(&registered_path(path), web::get().to(observe));
     }
 }
 
@@ -546,6 +816,10 @@ mod tests {
             include_str!("../source/database/migrate_data_export.sql"),
             include_str!("../source/database/migrate_federation.sql"),
             include_str!("../source/database/migrate_target_monitor.sql"),
+            include_str!("../source/database/migrate_open_api.sql"),
+            include_str!("../source/database/migrate_threat_intel.sql"),
+            include_str!("../source/database/migrate_syslog.sql"),
+            include_str!("../source/database/migrate_syslog_backfill.sql"),
             include_str!("../source/database/migrate_resource_events.sql"),
             include_str!("../source/database/migrate_resource_events.sql"),
         ] {
@@ -622,13 +896,18 @@ mod tests {
         client.execute("INSERT INTO session(user_id,token,csrf_token,totp_verify_successful) VALUES($1,$2,$2,TRUE)", &[&owner,&token]).await.unwrap();
         let web_events = web::Data::new(events.clone());
         let web_pool = web::Data::new(pool.clone());
+        let cache = crate::system_resource_cache::SystemResourceCache::new();
+        let systems = crate::system_resources::Systems::new();
         let app = test::init_service(
             App::new()
+                .app_data(web::Data::new(cache.clone()))
+                .app_data(web::Data::new(systems.clone()))
                 .app_data(web_events)
                 .app_data(web_pool)
                 .wrap(crate::middlewares::smiddleware::AuthMiddleware)
                 .configure(configure)
-                .configure(crate::target_monitor::configure),
+                .configure(crate::target_monitor::configure)
+                .service(crate::handlers::system_maintenance::get_maintenance_status),
         )
         .await;
         let unauthorized = test::call_service(
@@ -895,6 +1174,232 @@ mod tests {
         );
         drop(body);
         assert!(events.connections.lock().unwrap().is_empty());
+        // Every added stream retains the GET's admin boundary, including snapshot data.
+        for (path, resource) in ROUTES {
+            if matches!(
+                *resource,
+                "system_data"
+                    | "system_history"
+                    | "scanner_detail"
+                    | "scanner_diagnostics"
+                    | "scanner_latency"
+                    | "backups"
+                    | "backup_repository"
+                    | "maintenance"
+                    | "statistics_cache"
+                    | "product_rules"
+                    | "syslog_status"
+                    | "syslog_jobs"
+                    | "intel_sources"
+                    | "intel_jobs"
+                    | "intel_articles"
+                    | "notification_deliveries"
+                    | "feishu_binding"
+            ) {
+                let path = path.replace("{id}", &Uuid::new_v4().to_string());
+                let denied = test::call_service(
+                    &app,
+                    test::TestRequest::get()
+                        .uri(&path)
+                        .cookie(Cookie::new("session", foreign_token.clone()))
+                        .to_request(),
+                )
+                .await;
+                assert_eq!(denied.status(), 403, "{path}");
+            }
+        }
+        client
+            .execute("UPDATE users SET role=1 WHERE id=$1", &[&other])
+            .await
+            .unwrap();
+        let response = test::call_service(
+            &app,
+            test::TestRequest::get()
+                .uri("/api/data/system-data/events")
+                .cookie(Cookie::new("session", foreign_token.clone()))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(response.status(), 200);
+        let mut snapshots = Box::pin(response.into_body());
+        assert_eq!(
+            futures_util::future::poll_fn(|cx| snapshots.as_mut().poll_next(cx))
+                .await
+                .unwrap()
+                .unwrap(),
+            frame("ready")
+        );
+        let initial = futures_util::future::poll_fn(|cx| snapshots.as_mut().poll_next(cx))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            std::str::from_utf8(&initial)
+                .unwrap()
+                .starts_with("event: snapshot\ndata: {")
+        );
+        assert!(
+            std::str::from_utf8(&initial)
+                .unwrap()
+                .contains("\"status_item\":[]")
+        );
+        let sample = crate::system_resources::SystemResource {
+            server_run_time: 1,
+            cpu: crate::system_resources::SystemCPU::new(systems.sys.clone()),
+            ram: crate::system_resources::SystemRAM::new(systems.sys.clone()),
+            disk: crate::system_resources::SystemDisk::new(systems.disk.clone()),
+            network: crate::system_resources::SystemNetwork::new(systems.network.clone()),
+            db_postgresql: crate::system_resources::DbResource::default(),
+            create_at: Some(123),
+        };
+        cache.record(sample);
+        let updated = tokio::time::timeout(
+            Duration::from_secs(2),
+            futures_util::future::poll_fn(|cx| snapshots.as_mut().poll_next(cx)),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+        let data = std::str::from_utf8(&updated)
+            .unwrap()
+            .strip_prefix("event: snapshot\ndata: ")
+            .unwrap()
+            .trim();
+        let value: serde_json::Value = serde_json::from_str(data).unwrap();
+        assert_eq!(value["status_item"][0]["create_at"], 123);
+        assert_eq!(value["total_c"], 1);
+        drop(snapshots);
+        assert!(events.active.lock().unwrap().is_empty());
+        // A single row fans out to its real collection/detail queries, after commit.
+        let mut notifications = events.sender.subscribe();
+        client
+            .execute(
+                "INSERT INTO scanner_info(scanner_id,name,create_user) VALUES($1,'sse scanner',$2)",
+                &[&Uuid::new_v4().to_string(), &other],
+            )
+            .await
+            .unwrap();
+        let mut resources = std::collections::HashSet::new();
+        while resources.len() < 3 {
+            let change = tokio::time::timeout(Duration::from_secs(2), notifications.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            if ["scanners", "scanner_detail", "dashboard"].contains(&change.resource.as_str()) {
+                resources.insert(change.resource);
+            }
+        }
+        assert_eq!(resources.len(), 3);
+        let mut notifications = events.sender.subscribe();
+        client.execute("INSERT INTO api_client(client_id,owner_user_id,name,kind,purpose,policy,requested_policy) VALUES($1,$2,'test app','personal','fixture','{}','{}')", &[&Uuid::new_v4(), &owner]).await.unwrap();
+        let change = tokio::time::timeout(Duration::from_secs(2), notifications.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(change.resource, "platform_overview");
+        assert_eq!(change.owner, Some(owner));
+        // Exercise newly observed state tables, including both platform ownership joins.
+        for (sql, resource) in [
+            ("INSERT INTO system_status DEFAULT VALUES", "system_history"),
+            (
+                "INSERT INTO backup_job(id,operation,status) VALUES('01900000-0000-7000-8000-000000000001','check','succeeded')",
+                "backups",
+            ),
+            (
+                "UPDATE system_maintenance_state SET message='committed SSE state', revision=revision+1",
+                "maintenance",
+            ),
+            (
+                "INSERT INTO statistics_instance(instance_id,status) VALUES('sse-fixture','{}')",
+                "statistics_cache",
+            ),
+            (
+                "INSERT INTO product_rule_version(revision,document,sha256,author,reason) VALUES(999,'{}','fixture','fixture','fixture')",
+                "product_rules",
+            ),
+            (
+                "INSERT INTO syslog_target_status(target_id) VALUES('01900000-0000-7000-8000-000000000002')",
+                "syslog_status",
+            ),
+            (
+                "UPDATE intel_source SET name=name||' updated' WHERE id='01800000-0000-7000-8000-000000000001'",
+                "intel_sources",
+            ),
+            (
+                "INSERT INTO intel_sync_run(id,source_id,source_revision) VALUES('01900000-0000-7000-8000-000000000003','01800000-0000-7000-8000-000000000001',1)",
+                "intel_jobs",
+            ),
+            (
+                "INSERT INTO intel_article(id,source_id,source_revision,url,title,feed_hash) VALUES('01900000-0000-7000-8000-000000000004','01800000-0000-7000-8000-000000000001',1,'https://example.test/article','fixture','fixture')",
+                "intel_articles",
+            ),
+        ] {
+            let mut notifications = events.sender.subscribe();
+            client.batch_execute(sql).await.unwrap();
+            loop {
+                let change = tokio::time::timeout(Duration::from_secs(2), notifications.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                if change.resource == resource {
+                    break;
+                }
+            }
+        }
+        client.batch_execute("INSERT INTO api_credential(id,client_id,name,secret_hash,scopes,expires_at) SELECT '01900000-0000-7000-8000-000000000005',id,'fixture','fixture','{}',NOW()+INTERVAL '1 day' FROM api_client WHERE name='test app';
+          INSERT INTO api_webhook(id,client_id,credential_id,url,event_types,signing_secret) SELECT '01900000-0000-7000-8000-000000000006',id,'01900000-0000-7000-8000-000000000005','https://example.test/hook','{}','fixture' FROM api_client WHERE name='test app';
+          INSERT INTO api_event_outbox(event_id,client_id,event_type,resource_id,payload,dedup_key) SELECT '01900000-0000-7000-8000-000000000007',id,'fixture','fixture','{}','fixture' FROM api_client WHERE name='test app';").await.unwrap();
+        for (sql, resource) in [
+            (
+                "INSERT INTO api_job(id,client_id,credential_id,policy_revision,kind,spec) SELECT '01900000-0000-7000-8000-000000000008',id,'01900000-0000-7000-8000-000000000005',1,'export','{}' FROM api_client WHERE name='test app'",
+                "platform_jobs",
+            ),
+            (
+                "INSERT INTO api_webhook_delivery(id,webhook_id,event_id) SELECT '01900000-0000-7000-8000-000000000009','01900000-0000-7000-8000-000000000006',id FROM api_event_outbox WHERE dedup_key='fixture'",
+                "platform_deliveries",
+            ),
+        ] {
+            let mut notifications = events.sender.subscribe();
+            client.batch_execute(sql).await.unwrap();
+            loop {
+                let change = tokio::time::timeout(Duration::from_secs(2), notifications.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                if change.resource == resource {
+                    assert_eq!(change.owner, Some(owner));
+                    break;
+                }
+            }
+        }
+        // No local maintenance state is installed in this worker: the read must use committed SQL.
+        let maintenance: serde_json::Value = test::call_and_read_body_json(
+            &app,
+            test::TestRequest::get()
+                .uri("/api/admin/system-maintenance")
+                .cookie(Cookie::new("session", foreign_token.clone()))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(maintenance["data"]["message"], "committed SSE state");
+        let scope = Scope {
+            resource: "platform_jobs",
+            key: None,
+            execution: None,
+        };
+        assert!(
+            !scope
+                .permitted(&pool, &user(owner, 2), Some("foreign app"))
+                .await
+                .unwrap()
+        );
+        assert!(
+            scope
+                .permitted(&pool, &user(other, 1), Some("foreign app"))
+                .await
+                .unwrap()
+        );
         drop(app);
         listener.abort();
         let _ = listener.await;
@@ -910,6 +1415,11 @@ mod tests {
             query_path("/api/inbox/events"),
             Some("/api/inbox/unread-count")
         );
+        for (template, _) in ROUTES {
+            let path = template.replace("{id}", &Uuid::new_v4().to_string());
+            assert!(query_path(&path).is_some(), "{path}");
+        }
+        assert_eq!(query_path("/api/admin/anything/events"), None);
         assert_eq!(query_path("/api/task/not-an-id/events"), None);
         assert_eq!(query_path("/api/config/events"), None);
         let id = Uuid::new_v4();

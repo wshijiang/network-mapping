@@ -957,6 +957,14 @@ pub async fn run(args: Clis) -> io::Result<()> {
         "resource-events",
         crate::realtime::listen(database_c2.clone(), resource_events.get_ref().clone()),
     );
+    background.spawn(
+        "resource-presence",
+        crate::realtime::sample_presence(pool.clone(), resource_events.get_ref().clone()),
+    );
+    background.spawn(
+        "resource-backup",
+        crate::realtime::sample_backup(backup_manager.clone(), resource_events.get_ref().clone()),
+    );
     let renderer_shutdown = report_renderer.clone();
     let http_server = HttpServer::new(move || {
         let request_log_tx = request_log_tx.clone();

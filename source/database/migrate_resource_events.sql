@@ -15,6 +15,7 @@ BEGIN
     IF TG_OP = 'DELETE' THEN row_data := to_jsonb(OLD);
     ELSE row_data := to_jsonb(NEW); END IF;
 
+    IF TG_ARGV[0]='preferences' AND row_data->>'namespace'<>'general' THEN RETURN NULL; END IF;
     IF TG_ARGV[1] = 'execution' THEN
         SELECT t.task_id, t.user_id, e.execution_id
           INTO resource_key, resource_owner, execution_key
@@ -24,6 +25,17 @@ BEGIN
         SELECT task_id, user_id INTO resource_key, resource_owner
           FROM scan_task WHERE id=(row_data->>'task_id')::INTEGER;
         execution_key := row_data->>'execution_id';
+    ELSIF TG_ARGV[1] = 'platform_webhook' THEN
+        SELECT a.client_id::TEXT, a.owner_user_id INTO resource_key, resource_owner
+          FROM api_webhook w JOIN api_client a ON a.id=w.client_id WHERE w.id=(row_data->>'webhook_id')::UUID;
+    ELSIF TG_ARGV[1] = 'platform_client' THEN
+        SELECT client_id::TEXT, owner_user_id INTO resource_key, resource_owner
+          FROM api_client WHERE id=(row_data->>'client_id')::INTEGER;
+    ELSIF TG_ARGV[1] = 'binding_connection' THEN
+        FOR resource_key IN SELECT id::TEXT FROM notification_channel WHERE settings->>'feishu_app_id'=row_data->>'app_id' LOOP
+            PERFORM pg_notify('nm_resource_events', json_build_object('resource', TG_ARGV[0], 'key', resource_key, 'owner', NULL, 'execution', NULL)::TEXT);
+        END LOOP;
+        RETURN NULL;
     ELSIF TG_ARGV[1] = 'monitor_rule' THEN
         SELECT id::TEXT, created_by INTO resource_key, resource_owner
           FROM target_monitor_rule WHERE id=(row_data->>'rule_id')::UUID;
@@ -47,7 +59,7 @@ END;
 $$ LANGUAGE plpgsql;
 
 DO $$
-DECLARE entry TEXT[];
+DECLARE entry TEXT[]; trigger_name TEXT;
 BEGIN
     FOREACH entry SLICE 1 IN ARRAY ARRAY[
         ['data_import_task','imports','id','created_by'],
@@ -65,12 +77,55 @@ BEGIN
         ['notification_inbox','inbox','id','user_id'],
         ['target_monitor_rule','monitor_rules','id','created_by'],
         ['target_monitor_run','monitor_rules','monitor_rule',''],
-        ['target_monitor_change','monitor_rules','monitor_rule','']
+        ['target_monitor_change','monitor_rules','monitor_rule',''],
+        ['system_status','system_history','id',''],
+        ['scan_task','dashboard','task_id','user_id'],
+        ['scanner_info','scanners','scanner_id',''],
+        ['scanner_info','scanner_detail','scanner_id',''],
+        ['scanner_info','dashboard','scanner_id',''],
+        ['scanner_outage','scanners','scanner_id',''],
+        ['scanner_outage','scanner_detail','scanner_id',''],
+        ['scanner_outage','dashboard','scanner_id',''],
+        ['scanner_latency_sample','scanner_latency','scanner_id',''],
+        ['scanner_diagnostic_job','scanner_diagnostics','scanner_id',''],
+        ['scanner_log_file','scanner_diagnostics','scanner_id',''],
+        ['scanner_error_event','scanner_diagnostics','scanner_id',''],
+        ['scanner_incident','scanner_diagnostics','scanner_id',''],
+        ['backup_job','backups','id',''],
+        ['system_maintenance_state','maintenance','singleton',''],
+        ['scan_task','maintenance','task_id',''],
+        ['users','access','id','id'],
+        ['runtime_configuration','preferences','namespace',''],
+        ['statistics_instance','statistics_cache','instance_id',''],
+        ['product_rule_library','product_rules','singleton',''],
+        ['product_rule_version','product_rules','revision',''],
+        ['product_rule_backfill','product_rules','revision',''],
+        ['syslog_target_status','syslog_status','target_id',''],
+        ['syslog_metric_minute','syslog_status','target_id',''],
+        ['syslog_backfill_job','syslog_jobs','id',''],
+        ['intel_source','intel_sources','id',''],
+        ['intel_sync_run','intel_jobs','id',''],
+        ['intel_sync_run','intel_sources','source_id',''],
+        ['intel_article','intel_articles','id',''],
+        ['notification_delivery','notification_deliveries','id',''],
+        ['feishu_binding_request','feishu_binding','channel_id',''],
+        ['feishu_binding_connection','feishu_binding','binding_connection',''],
+        ['api_job','platform_jobs','platform_client',''],
+        ['api_webhook_delivery','platform_deliveries','platform_webhook',''],
+        ['api_job','platform_overview','platform_client',''],
+        ['api_webhook_delivery','platform_overview','platform_webhook',''],
+        ['api_call_log','platform_overview','platform_client',''],
+        ['api_client','platform_overview','client_id','owner_user_id'],
+        ['api_console_grant','access','user_id','user_id']
     ] LOOP
+        IF to_regclass(entry[1]) IS NULL THEN CONTINUE; END IF;
+        -- Separate names allow one table to invalidate several actual query resources.
+        trigger_name := 'resource_changed_' || entry[2];
         EXECUTE format('DROP TRIGGER IF EXISTS resource_changed ON %I', entry[1]);
-        EXECUTE format('CREATE TRIGGER resource_changed AFTER INSERT OR UPDATE OR DELETE ON %I
+        EXECUTE format('DROP TRIGGER IF EXISTS %I ON %I', trigger_name, entry[1]);
+        EXECUTE format('CREATE TRIGGER %I AFTER INSERT OR UPDATE OR DELETE ON %I
             FOR EACH ROW EXECUTE FUNCTION notify_resource_change(%L,%L,%L)',
-            entry[1],entry[2],entry[3],entry[4]);
+            trigger_name,entry[1],entry[2],entry[3],entry[4]);
     END LOOP;
 END;
 $$;

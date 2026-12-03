@@ -475,7 +475,7 @@ sudo journalctl -u network-mapping-server -n 100 --no-pager
 
 ## 资源状态实时更新（SSE）
 
-配套控制台通过资源级 SSE 观察后台状态，现有查询、分页、创建、取消、重试和下载 API 保持原有职责。事件只提示重新查询，不包含任务结果、通知正文或跨资源业务数据。连接与页面生命周期一致；铃铛另行观察当前用户收件箱。
+配套控制台通过资源级 SSE 观察后台状态，现有查询、分页、创建、取消、重试和下载 API 保持原有职责。数据库资源事件只提示重新查询，不包含任务结果、通知正文或跨资源业务数据。系统资源流直接发送已有采样器的完整快照，结构与原 `GET /api/data/system-data` 响应一致。连接与页面生命周期一致；铃铛另行观察当前用户收件箱。
 
 | 观察对象 | GET 事件接口 |
 | --- | --- |
@@ -489,6 +489,20 @@ sudo journalctl -u network-mapping-server -n 100 --no-pager
 | 目标监控规则集合 / 最近变化 | `/api/target-monitor/rules/events`、`/api/target-monitor/changes/events` |
 | 某条监控规则的运行历史 | `/api/target-monitor/rules/{id}/runs/events` |
 | 单次监控运行的变化明细 | `/api/target-monitor/runs/{id}/changes/events` |
+| 仪表盘资源快照 / 概览 | `/api/data/system-data/events`、`/api/dashboard/overview/events` |
+| 系统资源趋势 / 数据库容量趋势 | `/api/data/system-resource-history/events`、`/api/data/database-size-history/events` |
+| 扫描器列表 / 详情 | `/api/scanner/list/events`、`/api/scanner/{id}/events` |
+| 扫描器诊断 / 延迟历史 | `/api/scanner/{id}/diagnostic-jobs/events`、`/api/scanner/{id}/latency-history/events` |
+| 备份作业 / 外部仓库摘要 | `/api/admin/backups/jobs/events`、`/api/admin/backups/summary/events` |
+| 维护状态 | `/api/admin/system-maintenance/events` |
+| 本人权限 / 系统时间设置 | `/api/access/events`、`/api/system/preferences/events` |
+| 统计缓存 / 产品规则进度 | `/api/analysis/statistics/cache/events`、`/api/product-rules/status/events` |
+| Syslog 状态 / 回填作业 | `/api/syslog/status/events`、`/api/syslog/backfill/events` |
+| 情报来源 / 同步作业 / 文章 | `/api/intel/sources/events`、`/api/intel/jobs/events`、`/api/intel/articles/events` |
+| 通知投递集合 / 单次投递 | `/api/notifications/deliveries/events`、`/api/notifications/deliveries/{id}/events` |
+| 指定渠道的飞书绑定 | `/api/notifications/channels/{id}/feishu-binding/events` |
+| 开放平台概览 / 作业 / 投递 | `/api/open-platform/overview/events`、`/api/open-platform/jobs/events`、`/api/open-platform/deliveries/events` |
+
 
 接口使用现有会话 Cookie；资源流继承对应查询接口的路由权限，并检查资源归属。导入、联测、域名发现仍仅管理员可用，域名发现仅观察本人作业。导出按用户归属过滤；管理员可以观察所有导出任务。报表按现有就绪状态、收件人及订阅规则检查。收件箱始终只观察当前用户，包括管理员。服务端每 15 秒复核会话、路由权限和所观察资源的可见性；失效时发送终止事件并关闭流。
 
@@ -496,21 +510,26 @@ sudo journalctl -u network-mapping-server -n 100 --no-pager
 
 `GET /api/target-monitor/runs/{id}/changes` 保留 `data.items`，并补充 `data.run`（与运行历史相同的公开字段：ID、规则 ID、任务 ID、状态、跳过原因、起止时间、变化数和摘要），供选中运行或通知深链刷新状态。SSE 本身仍只推送重新查询提示，告警投递继续使用已有站内通知和渠道队列。
 
-响应为 `text/event-stream`，事件数据当前均为 `{}`：
+响应为 `text/event-stream`。除 `snapshot` 外，事件数据均为 `{}`：
 
-- `ready`：监听已经建立，客户端应查询当前状态。
+- `ready`：监听已经建立，客户端应查询当前状态；系统资源流紧接着发送最新 `snapshot`，无需再发起初始资源查询。
+- `snapshot`：仅系统资源流发送，携带原查询响应结构的完整 JSON。每次已有采样器发布时推送；慢消费者只保留最新值，不堆积历史样本。
 - `changed`：对应资源发生变化，应合并刷新当前查询。
 - `resync_required`：缓冲溢出或监听恢复，需要重新查询。
 - `heartbeat`：每 15 秒保活。
 - `unauthorized`、`forbidden`：会话或权限失效，停止观察。
 - `unavailable`：事件监听不可用，重新连接并按需降级查询。
 
-事件没有历史重放保证，不使用 `Last-Event-ID` 补发。首次连接及每次重连均重新查询快照；服务端在发送 `ready` 前先注册监听，初始化期间的变化会保留在有界队列中。每条流最多每秒发送一条变更提示，积压的变更合并为一次重新查询。每进程共享 512 条通知缓冲，最多 512 条活动流、每用户每实例最多 8 条；超限返回 `429`。监听尚未就绪时返回 `503`。
+事件没有历史重放保证，不使用 `Last-Event-ID` 补发。首次连接及每次重连均重新同步快照；服务端在发送 `ready` 前先注册监听，初始化期间的变化会保留在有界队列中。每条流最多每秒发送一条变更提示，积压的变更合并为一次重新查询。每进程共享 512 条通知缓冲，最多 512 条活动流、每用户每实例最多 8 条；超限返回 `429`。数据库事件监听尚未就绪时返回 `503`；本机系统资源快照不依赖 LISTEN 是否在线，仍需通过会话复核。
 
 启动自动执行 `migrate_resource_events.sql`，在状态表上建立轻量通知触发器。通知随事务提交生效，回滚不会通知；仅续租等内部字段变化不会触发刷新。每个服务实例另开一条 PostgreSQL `LISTEN` 连接，不长期占用查询连接池，也不为每个浏览器启动数据库轮询。数据库连接预算应计入这条额外连接。后台进度、投影及 OS/Web 识别检查点均可触发任务更新；前端对任务索引执行事件后的有限补查，不对每个识别批次强制刷新 Elasticsearch。
 
+仪表盘系统资源通过共享内存 watch 通道订阅已有采样器，保持服务端配置的采样周期，不为浏览器重复采样或查询数据库。趋势在持久化采样后收到事件，控制台按分钟合并更新，固定自定义历史范围不跟随实时数据。扫描器在线/延迟过期判定会随时间改变；每实例仅在相关页面有订阅时运行一份 5 秒共享检查，只在状态变化时发出通知。pgBackRest 可能由外部 systemd 执行；有备份摘要订阅时每实例以 10 秒间隔调用一次受原超时约束的 `info`，结果变化才推送，不为每个客户端执行命令。最后一个对应订阅关闭后停止这些检查。
+
+新增管理资源延续管理员边界；扫描器列表仍由原查询裁剪可见内容，详情、诊断及历史只允许管理员。`/api/access/events` 仅接收当前用户的权限变更；时间设置仅在 `general` 配置变更时通知。开放平台事件按应用归属过滤，平台 admin/operator/auditor 继承其全局查询范围；普通开发者只接收自己应用的变化。维护状态查询从数据库读取已提交快照，不重置协调器的排空计数。
+
 代理必须支持流式响应并关闭缓冲与缓存。生产入口建议启用 HTTP/2，减少多个可见标签页受到 HTTP/1.1 连接数限制的影响。已有 `deploy/nginx/frontend-proxy.conf` 已设置 `proxy_buffering off`、`proxy_cache off` 和 `proxy_read_timeout 600s`；实际网关和负载均衡的空闲超时应大于 15 秒心跳间隔。应用返回 `X-Accel-Buffering: no` 和 `Cache-Control: no-cache, no-store, no-transform`。避免在中间层压缩或缓存 SSE。直连前端复用 `runtime-config.json` 后端地址与既有凭据 CORS 配置，无需把会话凭据写进 URL。
 
-验收时在浏览器 Network 中查看对应资源的 `/events` 请求及持续到达的心跳；修改另一个资源不应刷新当前详情。短暂断网恢复后应重新出现 `ready` 并更新查询。若一直降级，检查 SSE 状态码、PostgreSQL LISTEN 连接、代理缓冲和网关超时。扫描器心跳、任务领取和监控采样保持原协议；未列出的管理页面仍使用原有刷新方式。
+验收时在浏览器 Network 中查看对应资源的 `/events` 请求及持续到达的心跳；修改另一个资源不应刷新当前详情。短暂断网恢复后应重新出现 `ready` 并更新查询。若一直降级，检查 SSE 状态码、PostgreSQL LISTEN 连接、代理缓冲和网关超时。扫描器心跳、任务领取和监控采样保持原协议。控制台原有的业务周期查询已全部迁移；输入防抖、动画、本地时钟和异常降级定时器保留。
 
 开发验证可运行 `cargo test --lib realtime` 和 `cargo test --lib resource_streams_inherit`。真实事务及 HTTP 流回归使用 `REALTIME_TEST_DATABASE_URL=<一次性 PostgreSQL URL> cargo test --lib realtime -- --ignored`；测试创建独立临时 schema，验证迁移可重复执行、回滚无通知、提交可达、归属权限及会话撤销，完成后清理 schema。不要指向生产数据库。
