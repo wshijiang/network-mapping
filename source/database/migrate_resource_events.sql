@@ -7,6 +7,25 @@ DECLARE
     resource_owner INTEGER;
     execution_key TEXT;
 BEGIN
+    IF TG_ARGV[0] = 'system_history' THEN
+        IF TG_OP = 'UPDATE' AND
+           (OLD.id, OLD.create_time, OLD.cpu, OLD.ram, OLD.disk, OLD.db_postgresql, OLD.db_elasticsearch)
+           IS NOT DISTINCT FROM
+           (NEW.id, NEW.create_time, NEW.cpu, NEW.ram, NEW.disk, NEW.db_postgresql, NEW.db_elasticsearch)
+        THEN
+            RETURN NULL;
+        END IF;
+        PERFORM pg_notify('nm_resource_events', json_build_object(
+            'resource', TG_ARGV[0],
+            'key', CASE TG_OP WHEN 'DELETE' THEN OLD.id::TEXT WHEN 'TRUNCATE' THEN '' ELSE NEW.id::TEXT END,
+            'sample_times', CASE WHEN TG_OP = 'TRUNCATE' THEN NULL ELSE
+                array_remove(ARRAY[
+                    CASE WHEN TG_OP IN ('UPDATE', 'DELETE') THEN OLD.create_time END,
+                    CASE WHEN TG_OP IN ('INSERT', 'UPDATE') THEN NEW.create_time END
+                ], NULL)
+            END)::TEXT);
+        RETURN NULL;
+    END IF;
     IF TG_OP = 'UPDATE' AND
        (to_jsonb(NEW) - ARRAY['lease_expires_at','lease_until','claim_token','locked_at','updated_at']) =
        (to_jsonb(OLD) - ARRAY['lease_expires_at','lease_until','claim_token','locked_at','updated_at']) THEN
@@ -128,5 +147,10 @@ BEGIN
             FOR EACH ROW EXECUTE FUNCTION notify_resource_change(%L,%L,%L)',
             trigger_name,entry[1],entry[2],entry[3],entry[4]);
     END LOOP;
+    IF to_regclass('system_status') IS NOT NULL THEN
+        DROP TRIGGER IF EXISTS resource_changed_system_history_truncate ON system_status;
+        CREATE TRIGGER resource_changed_system_history_truncate AFTER TRUNCATE ON system_status
+            FOR EACH STATEMENT EXECUTE FUNCTION notify_resource_change('system_history','id','');
+    END IF;
 END;
 $$;

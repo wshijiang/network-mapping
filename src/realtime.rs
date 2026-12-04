@@ -1,6 +1,6 @@
 //! Resource-scoped, lossy invalidations. Queries remain the source of truth.
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -18,6 +18,7 @@ use uuid::Uuid;
 use crate::{
     admin::{UserBaseI, UserSession},
     config::DatabaseConfig,
+    handlers::system_resources::LiveHistory,
     login::{LoginToken, SessionCheck},
 };
 
@@ -155,6 +156,7 @@ struct Change {
     key: String,
     owner: Option<i32>,
     execution: Option<String>,
+    sample_times: Option<Vec<i64>>,
 }
 
 #[derive(Clone)]
@@ -205,6 +207,7 @@ impl ResourceEvents {
             key,
             owner: None,
             execution: None,
+            sample_times: None,
         });
     }
 
@@ -215,6 +218,7 @@ impl ResourceEvents {
             key: String::new(),
             owner: None,
             execution: None,
+            sample_times: None,
         });
     }
 }
@@ -477,6 +481,8 @@ impl Scope {
 #[serde(deny_unknown_fields)]
 struct Options {
     execution_id: Option<Uuid>,
+    range: Option<String>,
+    granularity: Option<String>,
 }
 
 fn frame(name: &str) -> web::Bytes {
@@ -496,6 +502,9 @@ struct StreamState {
     snapshot: Option<tokio::sync::watch::Receiver<Option<crate::system_resources::SystemResource>>>,
     systems: Option<web::Data<crate::system_resources::Systems>>,
     snapshot_pending: bool,
+    history: Option<LiveHistory>,
+    history_tick: tokio::time::Interval,
+    history_frames: VecDeque<web::Bytes>,
     ready: bool,
     done: bool,
     _lease: Lease,
@@ -529,6 +538,24 @@ async fn observe(
     if options.execution_id.is_some() && *resource != "tasks" {
         return HttpResponse::BadRequest().finish();
     }
+    let options = options.into_inner();
+    let history = match options.range {
+        Some(range) if *resource == "system_history" => {
+            match LiveHistory::new(
+                &range,
+                options.granularity,
+                template == "/api/data/database-size-history/events",
+            ) {
+                Ok(history) => Some(history),
+                Err(message) => {
+                    return HttpResponse::BadRequest()
+                        .json(serde_json::json!({ "message": message }));
+                }
+            }
+        }
+        None if options.granularity.is_none() => None,
+        _ => return HttpResponse::BadRequest().finish(),
+    };
     let scope = Scope {
         resource,
         key,
@@ -567,9 +594,14 @@ async fn observe(
         resource,
         active: events.active.clone(),
     };
+    let mut history_tick = tokio::time::interval(Duration::from_secs(60));
+    history_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let state = StreamState {
         _active: active,
         snapshot_pending: snapshot.is_some(),
+        history,
+        history_tick,
+        history_frames: VecDeque::new(),
         snapshot,
         systems,
         events,
@@ -635,6 +667,20 @@ async fn observe(
                     state.done = name != "heartbeat";
                     return Some((Ok(frame(name)),state));
                 }
+                _ = std::future::ready(()), if !state.history_frames.is_empty() => {
+                    if let Some(chunk) = state.history_frames.pop_front() {
+                        return Some((Ok(chunk), state));
+                    }
+                }
+                _ = state.history_tick.tick(), if state.history.is_some() => {
+                    if let Some(history) = &mut state.history {
+                        match tokio::time::timeout(Duration::from_secs(8), history.frames(&state.pool, chrono::Utc::now().timestamp())).await {
+                            Ok(Ok(frames)) => state.history_frames = frames,
+                            // Retry through normal SSE reconnection and the existing HTTP fallback.
+                            _ => {state.done = true; return Some((Ok(frame("unavailable")), state));}
+                        }
+                    }
+                }
                 changed = async {
                     match &mut state.snapshot {
                         Some(receiver) => receiver.changed().await,
@@ -647,15 +693,30 @@ async fn observe(
                 change = state.receiver.recv() => {
                     let change = match change {
                         Ok(change) => change,
-                        Err(broadcast::error::RecvError::Lagged(_)) => return Some((Ok(frame("resync_required")),state)),
+                        Err(broadcast::error::RecvError::Lagged(_)) => {
+                            if let Some(history) = &mut state.history {
+                                history.resync();
+                                continue;
+                            }
+                            return Some((Ok(frame("resync_required")),state));
+                        },
                         Err(broadcast::error::RecvError::Closed) => {state.done=true; return Some((Ok(frame("unavailable")),state));},
                     };
                     if change.resource == "*" {
                         if state.snapshot.is_some() { continue; }
-                        let name = if state.events.online.load(Ordering::Acquire) { "resync_required" } else { state.done=true; "unavailable" };
+                        let online = state.events.online.load(Ordering::Acquire);
+                        if let Some(history) = &mut state.history && online {
+                            history.resync();
+                            continue;
+                        }
+                        let name = if online { "resync_required" } else { state.done=true; "unavailable" };
                         return Some((Ok(frame(name)),state));
                     }
                     if !state.scope.matches(&change, &state.user) { continue; }
+                    if let Some(history) = &mut state.history {
+                        history.changed(change.sample_times);
+                        continue;
+                    }
                     if state.scope.resource.starts_with("platform_") && change.owner != Some(state.user.id) {
                         match state.scope.permitted(&state.pool, &state.user, Some(&change.key)).await {
                             Ok(true) => {}, Ok(false) => continue,
@@ -728,6 +789,14 @@ mod tests {
         }
     }
 
+    fn history_payload(chunk: &[u8]) -> serde_json::Value {
+        let json = std::str::from_utf8(chunk)
+            .unwrap()
+            .strip_prefix("event: snapshot\ndata: ")
+            .unwrap();
+        serde_json::from_str(json).unwrap()
+    }
+
     #[test]
     fn resources_owners_and_executions_are_filtered_before_delivery() {
         let scope = Scope {
@@ -740,6 +809,7 @@ mod tests {
             key: "task-a".into(),
             owner: Some(2),
             execution: Some("execution-a".into()),
+            sample_times: None,
         };
         assert!(!scope.matches(&change, &user(1, 2)));
         assert!(scope.matches(&change, &user(2, 2)));
@@ -778,6 +848,7 @@ mod tests {
                 key: "selected".into(),
                 owner: Some(2),
                 execution: None,
+                sample_times: None,
             };
             assert!(scope.matches(&change, &user(2, 2)));
             assert!(!scope.matches(&change, &user(3, 2)));
@@ -1271,6 +1342,125 @@ mod tests {
         assert_eq!(value["total_c"], 1);
         drop(snapshots);
         assert!(events.active.lock().unwrap().is_empty());
+        // Both authorized trend endpoints send a real initial data window.
+        let end = chrono::Utc::now().timestamp().div_euclid(60) * 60;
+        let oldest = end - 1_800;
+        let sample_time = end - 120;
+        let sample_id: i32 = client.query_one(
+            "INSERT INTO system_status(create_time,cpu,db_postgresql) VALUES($1,'{\"cpu_usage\":60}','{\"db_library_size\":512}') RETURNING id",
+            &[&sample_time],
+        ).await.unwrap().get(0);
+        for (path, metric, expected) in [
+            (
+                "/api/data/system-resource-history/events",
+                "cpu_avg",
+                serde_json::json!(60.0),
+            ),
+            (
+                "/api/data/database-size-history/events",
+                "database_size",
+                serde_json::json!(512),
+            ),
+        ] {
+            let response = test::call_service(
+                &app,
+                test::TestRequest::get()
+                    .uri(&format!("{path}?range=30m&granularity=1m"))
+                    .cookie(Cookie::new("session", foreign_token.clone()))
+                    .to_request(),
+            )
+            .await;
+            assert_eq!(response.status(), 200);
+            let mut body = Box::pin(response.into_body());
+            let ready = futures_util::future::poll_fn(|cx| body.as_mut().poll_next(cx))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(ready, frame("ready"));
+            let chunk = futures_util::future::poll_fn(|cx| body.as_mut().poll_next(cx))
+                .await
+                .unwrap()
+                .unwrap();
+            let initial = history_payload(&chunk);
+            assert_eq!(initial["replace"], true);
+            assert_eq!(initial["meta"]["granularity"], "1m");
+            let point = initial["points"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|point| point["timestamp_ms"] == sample_time * 1_000)
+                .unwrap();
+            assert_eq!(point[metric], expected);
+        }
+
+        client
+            .execute(
+                "INSERT INTO system_status(create_time,cpu,db_postgresql) VALUES
+                ($1,'{\"cpu_usage\":90}','{\"db_library_size\":100}'),
+                ($2,'{\"cpu_usage\":20}','{\"db_library_size\":200}')",
+                &[&(oldest + 3), &(oldest + 25)],
+            )
+            .await
+            .unwrap();
+        let mut resource = LiveHistory::new("30m", Some("1m".into()), false).unwrap();
+        let mut database = LiveHistory::new("30m", Some("1m".into()), true).unwrap();
+        for history in [&mut resource, &mut database] {
+            let initial = history.frames(&pool, end).await.unwrap();
+            assert_eq!(history_payload(&initial[0])["meta"]["point_count"], 30);
+        }
+        let mut changes = events.sender.subscribe();
+        let moved_time = sample_time + 60;
+        client
+            .execute(
+                "UPDATE system_status SET create_time=$1 WHERE id=$2",
+                &[&moved_time, &sample_id],
+            )
+            .await
+            .unwrap();
+        let change = tokio::time::timeout(Duration::from_secs(2), changes.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(change.sample_times, Some(vec![sample_time, moved_time]));
+
+        for (mut history, database) in [(resource, false), (database, true)] {
+            history.changed(change.sample_times.clone());
+            let delta = history.frames(&pool, end + 10).await.unwrap();
+            let delta = history_payload(&delta[0]);
+            assert_eq!(delta["replace"], false);
+            let points = delta["points"].as_array().unwrap();
+            assert_eq!(
+                points.len(),
+                4,
+                "only the boundary and moved sample buckets"
+            );
+            assert_eq!(points[0]["sample_count"], 1, "one old sample expired");
+            assert_eq!(points[1]["sample_count"], 0, "old bucket is cleared");
+            assert_eq!(points[2]["sample_count"], 1, "new bucket has the sample");
+            assert_eq!(points[3]["sample_count"], 0, "new empty time bucket");
+            if database {
+                assert_eq!(points[0]["database_size"], 200);
+                assert_eq!(points[2]["database_size"], 512);
+            } else {
+                assert_eq!(points[0]["cpu_avg"], 20.0);
+                assert_eq!(points[0]["cpu_max"], 20.0);
+                assert_eq!(points[2]["cpu_avg"], 60.0);
+            }
+            history.resync();
+            let reset = history.frames(&pool, end + 10).await.unwrap();
+            assert_eq!(history_payload(&reset[0])["replace"], true);
+        }
+        client
+            .batch_execute("TRUNCATE system_status")
+            .await
+            .unwrap();
+        let reset = tokio::time::timeout(Duration::from_secs(2), changes.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(reset.resource, "system_history");
+        assert_eq!(reset.sample_times, None);
+
         // A single row fans out to its real collection/detail queries, after commit.
         let mut notifications = events.sender.subscribe();
         client

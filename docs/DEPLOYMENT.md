@@ -490,7 +490,7 @@ sudo journalctl -u network-mapping-server -n 100 --no-pager
 | 某条监控规则的运行历史 | `/api/target-monitor/rules/{id}/runs/events` |
 | 单次监控运行的变化明细 | `/api/target-monitor/runs/{id}/changes/events` |
 | 仪表盘资源快照 / 概览 | `/api/data/system-data/events`、`/api/dashboard/overview/events` |
-| 系统资源趋势 / 数据库容量趋势 | `/api/data/system-resource-history/events`、`/api/data/database-size-history/events` |
+| 系统资源趋势 / 数据库容量趋势 | `/api/data/system-resource-history/events?range=30m&granularity=auto`、`/api/data/database-size-history/events?range=30m&granularity=auto` |
 | 扫描器列表 / 详情 | `/api/scanner/list/events`、`/api/scanner/{id}/events` |
 | 扫描器诊断 / 延迟历史 | `/api/scanner/{id}/diagnostic-jobs/events`、`/api/scanner/{id}/latency-history/events` |
 | 备份作业 / 外部仓库摘要 | `/api/admin/backups/jobs/events`、`/api/admin/backups/summary/events` |
@@ -512,8 +512,8 @@ sudo journalctl -u network-mapping-server -n 100 --no-pager
 
 响应为 `text/event-stream`。除 `snapshot` 外，事件数据均为 `{}`：
 
-- `ready`：监听已经建立，客户端应查询当前状态；系统资源流紧接着发送最新 `snapshot`，无需再发起初始资源查询。
-- `snapshot`：仅系统资源流发送，携带原查询响应结构的完整 JSON。每次已有采样器发布时推送；慢消费者只保留最新值，不堆积历史样本。
+- `ready`：监听已经建立。依赖变更通知的客户端会读取当前状态。系统资源流和带滚动范围的趋势流紧接着发送 `snapshot`。
+- `snapshot`：系统资源流发送原查询响应结构的完整 JSON。慢消费者只保留最新值。趋势流发送滚动窗口的完整快照或变化时间桶。
 - `changed`：对应资源发生变化，应合并刷新当前查询。
 - `resync_required`：缓冲溢出或监听恢复，需要重新查询。
 - `heartbeat`：每 15 秒保活。
@@ -522,9 +522,11 @@ sudo journalctl -u network-mapping-server -n 100 --no-pager
 
 事件没有历史重放保证，不使用 `Last-Event-ID` 补发。首次连接及每次重连均重新同步快照；服务端在发送 `ready` 前先注册监听，初始化期间的变化会保留在有界队列中。每条流最多每秒发送一条变更提示，积压的变更合并为一次重新查询。每进程共享 512 条通知缓冲，最多 512 条活动流、每用户每实例最多 8 条；超限返回 `429`。数据库事件监听尚未就绪时返回 `503`；本机系统资源快照不依赖 LISTEN 是否在线，仍需通过会话复核。
 
-启动自动执行 `migrate_resource_events.sql`，在状态表上建立轻量通知触发器。通知随事务提交生效，回滚不会通知；仅续租等内部字段变化不会触发刷新。每个服务实例另开一条 PostgreSQL `LISTEN` 连接，不长期占用查询连接池，也不为每个浏览器启动数据库轮询。数据库连接预算应计入这条额外连接。后台进度、投影及 OS/Web 识别检查点均可触发任务更新；前端对任务索引执行事件后的有限补查，不对每个识别批次强制刷新 Elasticsearch。
+启动自动执行 `migrate_resource_events.sql`，在状态表上建立轻量通知触发器。通知随事务提交生效，回滚不会通知；仅续租等内部字段变化不会触发刷新。每个服务实例另开一条 PostgreSQL `LISTEN` 连接。趋势流只在计算快照或增量时临时借用查询连接。数据库连接预算应计入这条额外连接。后台进度、投影及 OS/Web 识别检查点均可触发任务更新；前端对任务索引执行事件后的有限补查，不对每个识别批次强制刷新 Elasticsearch。
 
-仪表盘系统资源通过共享内存 watch 通道订阅已有采样器，保持服务端配置的采样周期，不为浏览器重复采样或查询数据库。趋势在持久化采样后收到事件，控制台按分钟合并更新，固定自定义历史范围不跟随实时数据。扫描器在线/延迟过期判定会随时间改变；每实例仅在相关页面有订阅时运行一份 5 秒共享检查，只在状态变化时发出通知。pgBackRest 可能由外部 systemd 执行；有备份摘要订阅时每实例以 10 秒间隔调用一次受原超时约束的 `info`，结果变化才推送，不为每个客户端执行命令。最后一个对应订阅关闭后停止这些检查。
+仪表盘系统资源通过共享内存 watch 通道订阅已有采样器，保持服务端配置的采样周期，不为浏览器重复采样或查询数据库。两种趋势接口接受 `range`（`30m`、`1h`、`6h`、`24h`、`7d`、`30d`）和原查询的 `granularity`。连接后查询完整窗口，之后每分钟按已提交的时间戳合并更新，复用历史查询的取值规则，只查询滚动边界和发生变化的桶。大批变更、监听恢复或变更积压会重新推送完整窗口。固定自定义范围继续通过普通 GET 查询。无参数事件接口继续发送变更通知。扫描器在线/延迟过期判定会随时间改变；每实例仅在相关页面有订阅时运行一份 5 秒共享检查，只在状态变化时发出通知。pgBackRest 可能由外部 systemd 执行；有备份摘要订阅时每实例以 10 秒间隔调用一次受原超时约束的 `info`，结果变化才推送，不为每个客户端执行命令。最后一个对应订阅关闭后停止这些检查。
+
+趋势 `snapshot` 事件携带窗口 `meta`、`first_bucket_ms` 与 `points`。同一次更新过大时会拆成多帧，`first` 和 `complete` 标记首尾，`replace` 标记全量替换。客户端收齐后按时间桶覆盖旧点并清除滚出窗口的点。SSE 正常时无需轮询聚合历史。查询超时、单个点超出流大小或传输中断时使用原历史 GET 降级，重连后以新窗口恢复。
 
 新增管理资源延续管理员边界；扫描器列表仍由原查询裁剪可见内容，详情、诊断及历史只允许管理员。`/api/access/events` 仅接收当前用户的权限变更；时间设置仅在 `general` 配置变更时通知。开放平台事件按应用归属过滤，平台 admin/operator/auditor 继承其全局查询范围；普通开发者只接收自己应用的变化。维护状态查询从数据库读取已提交快照，不重置协调器的排空计数；执行实例变化也会通知运行中/维护保留计数，即使父任务汇总未变化。规则管理的状态与进度查询在返回前确保对应已发布版本已加载到本机，跨实例 `new_only` 发布无需等待后续回填事件；版本与摘要一致时不重复读取和编译完整规则。
 
