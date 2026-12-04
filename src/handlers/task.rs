@@ -437,12 +437,15 @@ impl Default for ScannerScanCapabilities {
 
 impl ScannerScanCapabilities {
     fn validate(&self) -> Result<(), &'static str> {
+        use crate::scan_control::creation::UDP_INVENTORY_SERVICES;
+
         if self.max_service_probes > 32
-            || self.service_protocols.len() > 15
+            || self.service_protocols.len() > 12 + UDP_INVENTORY_SERVICES.len()
             || self.service_protocols.iter().any(|s| {
-                !matches!(
-                    s.as_str(),
-                    "dns"
+                !UDP_INVENTORY_SERVICES.contains(&s.as_str())
+                    && !matches!(
+                        s.as_str(),
+                        "dns"
                         | "vnc"
                         | "dot"
                         | "doh"
@@ -452,15 +455,12 @@ impl ScannerScanCapabilities {
                         | "opcua"
                         | "mqtt"
                         | "mqtts"
-                        | "dns_udp"
-                        | "enip_udp"
-                        | "bacnet"
                         // Retired passive-UDP values stay tolerated so old
                         // scanners keep heartbeating during rolling upgrades;
                         // the server never creates tasks using them anymore.
                         | "opcua_pubsub"
                         | "enip_io"
-                )
+                    )
             })
         {
             return Err("unsupported service protocols");
@@ -3422,16 +3422,19 @@ mod tests {
     #[test]
     fn scan_capabilities_are_allowlisted() {
         let valid = ScannerScanCapabilities {
-            plan_versions: vec![1],
+            plan_versions: vec![1, 2],
             profiles: vec![
                 "legacy".into(),
                 "port_only".into(),
                 "vulnerability_scan".into(),
+                "udp_inventory".into(),
             ],
             stages: vec!["port_discovery".into(), "vulnerability_detection".into()],
             explicit_dns_resolvers: false,
-            service_protocols: vec![],
-            max_service_probes: 0,
+            service_protocols: ["dns_udp", "enip_udp", "bacnet", "ntp", "stun", "enip_io"]
+                .map(String::from)
+                .to_vec(),
+            max_service_probes: 5,
         };
         assert!(valid.validate().is_ok());
 

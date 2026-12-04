@@ -14,6 +14,9 @@ use crate::{admin, audit};
 pub const DEFAULT_SCAN_PORTS: &str = "1-11000,11211,20000,27017,47808,11210,11300,11371,12174,13720,13721,16379,16992,16993,17185,19071,26379,27018,27019,28015,29015,34962-34964,37777,44818,50000,50090,51413,51820,60010,60030,61613,61616,62078,64738";
 /// Historical full-port default; existing tasks keep it and stay reusable.
 pub const LEGACY_FULL_SCAN_PORTS: &str = "1-65535";
+pub(crate) const UDP_INVENTORY_SERVICES: [&str; 5] =
+    ["dns_udp", "enip_udp", "bacnet", "ntp", "stun"];
+const DEFAULT_UDP_SERVICES: [&str; 3] = ["dns_udp", "enip_udp", "bacnet"];
 
 /// Expands a comma-separated port expression (`80,443,8000-8010`) into a set.
 /// Returns `None` for malformed segments so callers can fail closed.
@@ -218,16 +221,10 @@ pub fn build_scan_plan(profile: &str) -> Result<Value, &'static str> {
 /// automatic protocol set so dispatch, recovery and workers share requirements.
 pub fn build_service_scan_plan(profile: &str, services: &[String]) -> Result<Value, &'static str> {
     if profile == "udp_inventory" {
-        let defaults = vec!["dns_udp".into(), "enip_udp".into(), "bacnet".into()];
-        let services = if services.is_empty() {
-            &defaults
-        } else {
-            services
-        };
-        if services.len() > 3
+        if services.len() > UDP_INVENTORY_SERVICES.len()
             || services
                 .iter()
-                .any(|s| !matches!(s.as_str(), "dns_udp" | "enip_udp" | "bacnet"))
+                .any(|service| !UDP_INVENTORY_SERVICES.contains(&service.as_str()))
             || services
                 .iter()
                 .collect::<std::collections::HashSet<_>>()
@@ -237,7 +234,11 @@ pub fn build_service_scan_plan(profile: &str, services: &[String]) -> Result<Val
             return Err("unsupported UDP service protocols");
         }
         let mut plan = build_scan_plan(profile)?;
-        plan["required_services"] = serde_json::json!(services);
+        plan["required_services"] = if services.is_empty() {
+            serde_json::json!(DEFAULT_UDP_SERVICES)
+        } else {
+            serde_json::json!(services)
+        };
         return Ok(plan);
     }
     if services.len() > 10
@@ -463,7 +464,12 @@ pub fn validate_udp_targets(
             IpNet::V6(n) => 128 - n.prefix_len(),
         };
         count = count.saturating_add(1u128.checked_shl(bits as u32).unwrap_or(u128::MAX));
-        if count > 256 || net.addr().is_multicast() || net.addr().is_unspecified() {
+        let addr = net.addr().to_canonical();
+        if count > 256
+            || addr.is_multicast()
+            || addr.is_unspecified()
+            || addr == std::net::Ipv4Addr::BROADCAST
+        {
             return Err("UDP inventory supports at most 256 unicast addresses");
         }
     }
@@ -592,21 +598,30 @@ mod protocol_options_tests {
     }
     #[test]
     fn udp_inventory_supports_automatic_protocols_and_remains_version_two_and_bounded() {
-        let plan = build_service_scan_plan_with_options(
-            "udp_inventory",
-            &["dns_udp".into(), "enip_udp".into()],
-            &Default::default(),
-        )
-        .unwrap();
+        let services = UDP_INVENTORY_SERVICES.map(String::from);
+        let plan =
+            build_service_scan_plan_with_options("udp_inventory", &services, &Default::default())
+                .unwrap();
         assert_eq!(plan["version"], 2);
         assert_eq!(plan["stages"].as_array().unwrap().len(), 1);
-        assert!(build_service_scan_plan("udp_inventory", &[]).is_ok());
+        assert_eq!(plan["required_services"], serde_json::json!(services));
+        assert_eq!(
+            build_service_scan_plan("udp_inventory", &[]).unwrap()["required_services"],
+            serde_json::json!(["dns_udp", "enip_udp", "bacnet"])
+        );
         assert!(build_service_scan_plan("udp_inventory", &["dns".into()]).is_err());
-        assert!(build_service_scan_plan("service_inventory", &["dns_udp".into()]).is_err());
+        for profile in ["service_inventory", "vulnerability_scan"] {
+            for service in ["dns_udp", "ntp", "stun"] {
+                assert!(build_service_scan_plan(profile, &[service.into()]).is_err());
+            }
+        }
         assert!(
             validate_udp_targets("udp_inventory", &["192.0.2.1".into()], "53,44818,47808").is_ok()
         );
         assert!(validate_udp_targets("udp_inventory", &["10.0.0.0/16".into()], "53").is_err());
+        assert!(
+            validate_udp_targets("udp_inventory", &["::ffff:224.0.0.1".into()], "123").is_err()
+        );
         assert!(validate_udp_targets("udp_inventory", &["192.0.2.1".into()], "1-65535").is_err());
         let options = ServiceProbeOptions {
             modbus_unit_id: Some(7),

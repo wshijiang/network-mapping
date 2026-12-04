@@ -1,6 +1,6 @@
 # 服务协议识别与部署
 
-本次扩展覆盖 DNS（TCP/UDP）、DoH、DoT、VNC，以及 Modbus TCP、EtherNet/IP、经典 S7comm、OPC UA、MQTT/MQTTS 和 BACnet/IP。端口用于选择探测目标，确认依赖协议响应或明确标记的被动证据；不会仅凭端口推断厂商、产品或漏洞。
+本页涵盖 DNS（TCP/UDP）、DoH、DoT、VNC、Modbus TCP、EtherNet/IP、经典 S7comm、OPC UA、MQTT/MQTTS、BACnet/IP、NTP 和 STUN。端口用于选择探测目标，确认依赖协议响应或明确标记的历史被动证据。
 
 ## 支持矩阵
 
@@ -8,6 +8,8 @@
 | --- | --- | --- |
 | `dns` | TCP/53 | 根 SOA、RD=0；长度分帧、随机事务与原始问题匹配，合法拒绝也可确认协议 |
 | `dns_udp` → `service=dns` | UDP/53 | 独立 UDP 任务；连接式来源过滤及相同 DNS 校验 |
+| `ntp` | UDP/123 | 显式选用；关联基本 NTP 响应，记录协议版本、层级和 Kiss-o’-Death 状态 |
+| `stun` | UDP/3478 | 显式选用；关联 Binding 响应，记录结果类别和响应码 |
 | `dot` | TCP/853 + TLS | 验证证书后进行 DNS 分帧和请求关联 |
 | `doh` | TCP/443 + HTTPS | 默认 POST `/dns-query`，校验 200、媒体类型及 DNS 正文；关闭重定向、代理继承和自动重试 |
 | `vnc` | TCP/5900 等 | 只接收合法 RFB 003.003 / 003.007 / 003.008 问候，不认证或进入桌面 |
@@ -43,7 +45,7 @@ TLS 的 `server_name` 仅控制 Host/SNI 与证书名校验，实际连接固定
 
 ## UDP 主动任务
 
-UDP 使用 plan v2，结果仍为上传协议 3；与 TCP 分开创建任务，当前不支持同一任务混合 TCP/UDP 或自动域名后续任务。服务端启动初始化更新任务 profile 约束；升级部署须同步程序随附的数据库初始化 SQL。`udp_inventory` 自动识别其支持的全部协议，无需手动勾选；服务端将规范化的默认集合写入 plan，预览、创建、调度与恢复共用此集合。默认 DNS、EtherNet/IP、BACnet/IP；经典 BACnet/IP 仅适用于 IPv4。旧 API 非空列表仍可限制范围。最多 256 个单播目标地址、最多 32 个明确端口，不使用隐式全端口扫描。
+UDP 使用 plan v2 和上传协议 3，与 TCP 分开创建任务。服务端启动初始化更新任务 profile 约束，升级部署须同步程序随附的数据库初始化 SQL。`udp_inventory` 默认选择 DNS、EtherNet/IP、BACnet/IP，经典 BACnet/IP 仅适用于 IPv4。控制台可调整协议勾选，通过 API 则使用 `required_services` 传入所需协议。预览、创建、调度与恢复共用保存的协议集合。目标限 256 个单播地址和 32 个明确端口，每个选中的协议会尝试每个已填写的端口。
 
 ```json
 {
@@ -51,6 +53,17 @@ UDP 使用 plan v2，结果仍为上传协议 3；与 TCP 分开创建任务，�
   "scan_profile": "udp_inventory"
 }
 ```
+
+仅识别 NTP 时，指定 `required_services` 和目标 UDP 端口。识别 STUN 可将协议改为 `stun`，常用端口为 `3478`。
+
+```json
+{
+  "ip": "192.0.2.123", "port": "123", "level": 1,
+  "scan_profile": "udp_inventory", "required_services": ["ntp"]
+}
+```
+
+部署顺序为服务端、扫描节点和配套 IPC 3 Worker、控制台。节点上报 `ntp` 或 `stun` 后才可领取相应任务，旧节点仍可领取默认 UDP 任务。NTP 与 STUN 使用原有上传和存储格式，无需为这两种协议单独迁移数据库。
 
 主动任务串行执行，受阶段累计期限、每目标超时、取消及速率限制；上限为节点配置与 5 次/秒中较小值，每请求最多接收 32 个不匹配报文，每报文最多 8192 字节。一个目标/端口完成后保存 ACK 检查点；恢复从下一端点继续。无有效响应不生成开放/关闭观察，也不产生伪造的成功服务。
 
@@ -62,7 +75,7 @@ UDP 使用 plan v2，结果仍为上传协议 3；与 TCP 分开创建任务，�
 
 Worker IPC 升为 **3**。升级时先暂停分配并排空旧 generation 的任务和检查点，再配套升级 Agent、Worker 与完整 IPC 3 模块包。不得混用旧 Worker 或通过删除状态库绕过预检。plan v1 与上传协议 3 保持兼容，新增 UDP 任务要求 plan v2；SQLite schema 不变。
 
-前端沿用现有 daisyUI 的表单、badge 和 details；任务创建默认自动识别，移除协议勾选，TLS/SNI、DoH 路径、Unit ID、TSAP 与 MQTT 版本集中在可折叠的高级参数内。显示协议证据、MQTT 认证拒绝及被动来源，动态字符串按文本转义。资产历史按 IP/端口/传输协议过滤，表格键区分 TCP/UDP。
+前端沿用现有 daisyUI 的表单、徽标和详情展开方式。TCP 任务默认自动识别，TLS/SNI、DoH 路径、Unit ID、TSAP 与 MQTT 版本集中在可折叠的高级参数内。UDP 任务可勾选所需的协议。显示协议证据、MQTT 认证拒绝及历史被动来源，动态字符串按文本转义。资产历史按 IP、端口及传输协议过滤。
 
 ## 存储升级与回滚
 
