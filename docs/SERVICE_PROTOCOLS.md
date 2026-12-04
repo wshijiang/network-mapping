@@ -1,6 +1,6 @@
 # 服务协议识别与部署
 
-本页涵盖 DNS（TCP/UDP）、DoH、DoT、VNC、Modbus TCP、EtherNet/IP、经典 S7comm、OPC UA、MQTT/MQTTS、BACnet/IP、NTP 和 STUN。端口用于选择探测目标，确认依赖协议响应或明确标记的历史被动证据。
+本页涵盖 DNS（TCP/UDP）、DoH、DoT、VNC、Modbus TCP、EtherNet/IP、经典 S7comm、OPC UA、MQTT/MQTTS、BACnet/IP、NTP、STUN、LDAP/LDAPS 和 AMQP/AMQPS。端口用于选择探测目标，确认依赖协议响应或明确标记的历史被动证据。
 
 ## 支持矩阵
 
@@ -10,6 +10,8 @@
 | `dns_udp` → `service=dns` | UDP/53 | 独立 UDP 任务；连接式来源过滤及相同 DNS 校验 |
 | `ntp` | UDP/123 | 显式选用；关联基本 NTP 响应，记录协议版本、层级和 Kiss-o’-Death 状态 |
 | `stun` | UDP/3478 | 显式选用；关联 Binding 响应，记录结果类别和响应码 |
+| `ldap` / `ldaps` | TCP/389 / TLS 636 | 显式选用；关联匿名 Root DSE 搜索结果，记录结果码 |
+| `amqp` / `amqps` | TCP/5672 / TLS 5671 | 显式选用；确认 AMQP 0-9-1 的 `Connection.Start` |
 | `dot` | TCP/853 + TLS | 验证证书后进行 DNS 分帧和请求关联 |
 | `doh` | TCP/443 + HTTPS | 默认 POST `/dns-query`，校验 200、媒体类型及 DNS 正文；关闭重定向、代理继承和自动重试 |
 | `vnc` | TCP/5900 等 | 只接收合法 RFB 003.003 / 003.007 / 003.008 问候，不认证或进入桌面 |
@@ -23,13 +25,23 @@
 | `enip_io` | IPv4 UDP/2222 等 | 被动接收 CPF Sequenced Address + Connected Data，校验连接标识与长度；只识别帧格式，不证明会话有效或端口开放 |
 | `opcua_pubsub` | IPv4 UDP/4840 等 | 被动接收 UADP v1 DataSet NetworkMessage，要求 Publisher/WriterGroup/Payload 标头及结构完整的 Variant keyframe。支持有界标量；加密/签名、分块、RawData、DataValue、数组、增量帧和复杂 Variant 暂不确认 |
 
-所有已实现 TCP 服务均纳入自动识别候选，包括工业协议；用户无需预先选择服务名称。端口只决定探测顺序，确认仍依赖合法响应。MQTT 原已有协议名称，本次替换为可验证版本、认证拒绝及 TLS 的原生握手。EtherNet/IP 不等同于罗克韦尔产品；OPC UA UDP 是 UADP PubSub，与 TCP HEL 识别独立。
+默认 TCP 候选包括工业协议，LDAP、LDAPS、AMQP 和 AMQPS 可在资产盘点时显式选择。端口只决定探测目标或顺序，确认依赖合法响应。MQTT 原生握手可识别协议版本、认证拒绝及 TLS。EtherNet/IP 表示协议，OPC UA UDP 的 UADP PubSub 与 TCP HEL 识别独立。
 
 ## TCP 任务
 
-`POST /api/task/create` 和 `/api/task/placement-preview` 支持 `service_probe_options`。TCP 使用既有 `service_inventory` / `vulnerability_scan`，plan v1；默认省略或留空 `required_services`，自动识别全部已实现协议。旧 API 非空 `required_services` 仍可限制探测范围，创建页不再要求选择协议。必需阶段执行完整即可完成任务，不要求所有目标识别成功。
+`POST /api/task/create` 和 `/api/task/placement-preview` 支持 `service_probe_options`。TCP 使用 plan v1，省略或留空 `required_services` 时执行默认自动识别。指定 LDAP、LDAPS、AMQP 或 AMQPS 时使用 `service_inventory`，填写 1 至 32 个明确的 TCP 端口。必需阶段执行完整即可完成任务，个别端点可能缺少确认所需的响应。
 
-节点默认采用 adaptive：按端口线索执行应用握手及 Banner/TLS/HTTP(S)，再用剩余预算回退；工业 TCP 502/44818/102/4840、DNS/DoT、VNC、MQTT/MQTTS 均有端口映射。HTTPS 常用端口会尝试 DoH；非标准端口发现 HTTPS 后，预算允许时细分 DoH，合法完整 RFB 问候可直接确认 VNC。standard 保留端口优先探测（HTTPS 同时确认 DoH），exhaustive 尝试所有支持的 TCP 模块，包括工业协议。非标准端口覆盖受策略、预算和期限限制，不保证每个端点都执行全部握手。
+```json
+{
+  "ip": "192.0.2.10", "port": "636", "level": 1,
+  "scan_profile": "service_inventory", "required_services": ["ldaps"],
+  "service_probe_options": {"server_name": "directory.example"}
+}
+```
+
+节点必须声明所选协议和足够的探测预算。先升级服务端，再配套升级扫描节点和 IPC 3 Worker，最后升级控制台。显式盘点只执行所选协议的应用层确认。明文 LDAP 返回合法拒绝时仍可确认协议；LDAPS 和 AMQPS 需先完成证书校验。AMQP 范围为 0-9-1。
+
+节点默认采用 adaptive：按端口线索执行应用握手及 Banner/TLS/HTTP(S)，再用剩余预算回退；工业 TCP 502/44818/102/4840、DNS/DoT、VNC、MQTT/MQTTS 均有端口映射。HTTPS 常用端口会尝试 DoH；非标准端口发现 HTTPS 后，预算允许时细分 DoH，合法完整 RFB 问候可直接确认 VNC。standard 保留端口优先探测（HTTPS 同时确认 DoH），exhaustive 尝试所有默认 TCP 候选模块，包括工业协议。非标准端口覆盖受策略、预算和期限限制，不保证每个端点都执行全部握手。
 
 ```json
 {

@@ -1715,6 +1715,72 @@ async fn native_service_creation_and_preview_agree_on_node_capabilities() {
     ).await.unwrap().get(0);
     assert_eq!(plan["required_services"], json!(["ntp", "stun"]));
 
+    let selection = json!({
+        "targets": ["192.0.2.1"],
+        "port": "636,5671",
+        "scan_profile": "service_inventory",
+        "required_services": ["ldaps", "amqps"],
+        "service_probe_options": {"server_name":"inventory.example"}
+    });
+    for (protocols, supported) in [(json!(["dot"]), false), (json!(["ldaps", "amqps"]), true)] {
+        let capabilities = json!({
+            "profiles": ["service_inventory"],
+            "max_service_probes": 2,
+            "service_protocols": protocols
+        });
+        f.pool
+            .get()
+            .await
+            .unwrap()
+            .execute(
+                "UPDATE scanner_info SET scan_capabilities=$2 WHERE scanner_id=$1",
+                &[&scanner.to_string(), &capabilities],
+            )
+            .await
+            .unwrap();
+        let response = test::call_service(
+            &app,
+            test::TestRequest::post()
+                .uri("/api/task/placement-preview")
+                .set_json(&selection)
+                .to_request(),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let data: Value = test::read_body_json(response).await;
+        assert_eq!(
+            data["data"]["candidates"].as_array().unwrap().len(),
+            usize::from(supported)
+        );
+    }
+    for ports in ["", "1-11000", "636,5671"] {
+        let response = test::call_service(
+            &app,
+            test::TestRequest::post()
+                .uri("/api/task/create")
+                .set_json(json!({
+                    "ip": "192.0.2.1", "port": ports, "level": 1,
+                    "scan_profile": "service_inventory", "required_services": ["ldaps", "amqps"],
+                    "dispatch_mode": "selected", "scanner_ids": [scanner]
+                }))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(
+            response.status(),
+            if ports == "636,5671" {
+                StatusCode::OK
+            } else {
+                StatusCode::BAD_REQUEST
+            }
+        );
+    }
+    let plan: Value = f.pool.get().await.unwrap().query_one(
+        "SELECT scan_plan FROM scan_task WHERE scan_profile='service_inventory' AND task_port='636,5671'",
+        &[],
+    ).await.unwrap().get(0);
+    assert_eq!(plan["required_services"], json!(["ldaps", "amqps"]));
+
     // The retired passive profile is rejected at the creation boundary even
     // when a scanner still advertises the legacy capability set.
     f.pool.get().await.unwrap().execute(

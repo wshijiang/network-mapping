@@ -16,6 +16,7 @@ pub const DEFAULT_SCAN_PORTS: &str = "1-11000,11211,20000,27017,47808,11210,1130
 pub const LEGACY_FULL_SCAN_PORTS: &str = "1-65535";
 pub(crate) const UDP_INVENTORY_SERVICES: [&str; 5] =
     ["dns_udp", "enip_udp", "bacnet", "ntp", "stun"];
+pub(crate) const TCP_INVENTORY_ONLY_SERVICES: [&str; 4] = ["ldap", "ldaps", "amqp", "amqps"];
 const DEFAULT_UDP_SERVICES: [&str; 3] = ["dns_udp", "enip_udp", "bacnet"];
 
 /// Expands a comma-separated port expression (`80,443,8000-8010`) into a set.
@@ -143,7 +144,7 @@ pub fn build_service_scan_plan_with_options(
         && !automatic_tcp
         && !services
             .iter()
-            .any(|s| matches!(s.as_str(), "dot" | "doh" | "mqtts"))
+            .any(|s| matches!(s.as_str(), "dot" | "doh" | "mqtts" | "ldaps" | "amqps"))
     {
         return Err("TLS options require an encrypted protocol");
     }
@@ -241,9 +242,9 @@ pub fn build_service_scan_plan(profile: &str, services: &[String]) -> Result<Val
         };
         return Ok(plan);
     }
-    if services.len() > 10
+    if services.len() > 10 + TCP_INVENTORY_ONLY_SERVICES.len()
         || services.iter().any(|s| {
-            !matches!(
+            !(matches!(
                 s.as_str(),
                 "dns"
                     | "vnc"
@@ -255,7 +256,8 @@ pub fn build_service_scan_plan(profile: &str, services: &[String]) -> Result<Val
                     | "opcua"
                     | "mqtt"
                     | "mqtts"
-            )
+            ) || (profile == "service_inventory"
+                && TCP_INVENTORY_ONLY_SERVICES.contains(&s.as_str())))
         })
         || services
             .iter()
@@ -278,9 +280,42 @@ pub fn build_service_scan_plan(profile: &str, services: &[String]) -> Result<Val
     Ok(plan)
 }
 
+pub(crate) fn validate_tcp_inventory_ports(
+    services: &[String],
+    ports: &str,
+) -> Result<(), &'static str> {
+    if services
+        .iter()
+        .any(|service| TCP_INVENTORY_ONLY_SERVICES.contains(&service.as_str()))
+        && !expand_port_set(ports).is_some_and(|ports| (1..=32).contains(&ports.len()))
+    {
+        return Err("LDAP and AMQP inventory requires 1 to 32 explicit TCP ports");
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod service_plan_tests {
     use super::*;
+
+    #[test]
+    fn extended_tcp_inventory_requires_selected_protocols_and_explicit_ports() {
+        let services = TCP_INVENTORY_ONLY_SERVICES.map(String::from);
+        let options = ServiceProbeOptions {
+            server_name: Some("internal.example".into()),
+            ..Default::default()
+        };
+        let plan = build_service_scan_plan_with_options("service_inventory", &services, &options)
+            .expect("explicit inventory plan");
+        assert_eq!(plan["required_services"], serde_json::json!(services));
+        assert_eq!(plan["stages"].as_array().unwrap().len(), 2);
+        assert!(build_service_scan_plan("vulnerability_scan", &services).is_err());
+        assert!(build_service_scan_plan("udp_inventory", &services).is_err());
+        assert!(validate_tcp_inventory_ports(&services, "389,636,5671-5672").is_ok());
+        for ports in ["", "1-11000", "0"] {
+            assert!(validate_tcp_inventory_ports(&services, ports).is_err());
+        }
+    }
     #[test]
     fn explicit_service_requirements_are_bounded_and_need_a_service_stage() {
         let plan =

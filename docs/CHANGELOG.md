@@ -4,6 +4,10 @@
 
 ## 未发布
 
+- **LDAP 与 AMQP 资产盘点** 预览和创建支持显式选择 LDAP、LDAPS、AMQP 和 AMQPS，并按节点能力、明确 TCP 端口和探测预算调度。[任务示例](SERVICE_PROTOCOLS.md#tcp-任务)
+
+- **OpenSearch REST 技术栈** Web 规则修订 8 从已有 HTTP/HTTPS 响应识别 OpenSearch，支持 `tech = opensearch` 和版本查询。[识别与历史回填](WEB_DETECTION.md#elasticsearch-与-opensearch-rest)
+
 - **NTP 与 STUN UDP 任务** 创建和预览允许显式选择 `ntp`、`stun`，按节点声明的协议和探测预算调度。省略协议时仍使用原有默认集合，兼容旧扫描节点。[任务示例与升级顺序](SERVICE_PROTOCOLS.md#udp-主动任务)
 
 - **旧投影规则回填** 服务观测引用时间与投影服务时间不一致时，按旧数据兼容路径批量查找原始服务证据，避免跳过仍有证据的当前及历史结果。

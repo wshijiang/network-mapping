@@ -437,12 +437,14 @@ impl Default for ScannerScanCapabilities {
 
 impl ScannerScanCapabilities {
     fn validate(&self) -> Result<(), &'static str> {
-        use crate::scan_control::creation::UDP_INVENTORY_SERVICES;
+        use crate::scan_control::creation::{TCP_INVENTORY_ONLY_SERVICES, UDP_INVENTORY_SERVICES};
 
         if self.max_service_probes > 32
-            || self.service_protocols.len() > 12 + UDP_INVENTORY_SERVICES.len()
+            || self.service_protocols.len()
+                > 12 + UDP_INVENTORY_SERVICES.len() + TCP_INVENTORY_ONLY_SERVICES.len()
             || self.service_protocols.iter().any(|s| {
                 !UDP_INVENTORY_SERVICES.contains(&s.as_str())
+                    && !TCP_INVENTORY_ONLY_SERVICES.contains(&s.as_str())
                     && !matches!(
                         s.as_str(),
                         "dns"
@@ -2249,6 +2251,13 @@ pub(crate) async fn create_task(
     if let Some(enabled) = create_data.web_content_enabled {
         scan_plan["web_content"] = serde_json::json!({"enabled": enabled});
     }
+    if let Err(message) = crate::scan_control::creation::validate_tcp_inventory_ports(
+        &create_data.required_services,
+        &create_data.port,
+    ) {
+        return HttpResponse::BadRequest()
+            .json(serde_json::json!({"success": false, "message": message}));
+    }
     if let Err(message) = crate::scan_control::creation::validate_udp_targets(
         &scan_profile,
         &task_info
@@ -3431,9 +3440,12 @@ mod tests {
             ],
             stages: vec!["port_discovery".into(), "vulnerability_detection".into()],
             explicit_dns_resolvers: false,
-            service_protocols: ["dns_udp", "enip_udp", "bacnet", "ntp", "stun", "enip_io"]
-                .map(String::from)
-                .to_vec(),
+            service_protocols: [
+                "dns_udp", "enip_udp", "bacnet", "ntp", "stun", "enip_io", "ldap", "ldaps", "amqp",
+                "amqps",
+            ]
+            .map(String::from)
+            .to_vec(),
             max_service_probes: 5,
         };
         assert!(valid.validate().is_ok());
