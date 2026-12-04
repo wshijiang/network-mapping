@@ -952,7 +952,19 @@ pub async fn run(args: Clis) -> io::Result<()> {
         ),
     );
 
-    let resource_events = web::Data::new(crate::realtime::ResourceEvents::new());
+    let sse_pool = pool.clone();
+    let sse_config = runtime_settings.sse.clone();
+    background.spawn("sse-configuration", async move {
+        loop {
+            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+            if let Err(error) = crate::sse_settings::refresh(&sse_pool, &sse_config).await {
+                tracing::warn!(event = "SseSettingsRefreshFailed", %error);
+            }
+        }
+    });
+    let resource_events = web::Data::new(crate::realtime::ResourceEvents::new(
+        runtime_settings.sse.clone(),
+    ));
     background.spawn(
         "resource-events",
         crate::realtime::listen(database_c2.clone(), resource_events.get_ref().clone()),

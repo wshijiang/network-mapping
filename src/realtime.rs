@@ -20,6 +20,8 @@ use crate::{
     config::DatabaseConfig,
     handlers::system_resources::LiveHistory,
     login::{LoginToken, SessionCheck},
+    runtime_config::RuntimeConfig,
+    sse_settings::SseLimits,
 };
 
 const ROUTES: &[(&str, &str)] = &[
@@ -163,28 +165,38 @@ struct Change {
 pub(crate) struct ResourceEvents {
     sender: broadcast::Sender<Change>,
     online: Arc<AtomicBool>,
-    connections: Arc<Mutex<HashMap<i32, usize>>>,
+    limits: RuntimeConfig<SseLimits>,
+    connections: Arc<Mutex<ConnectionCounts>>,
     active: Arc<Mutex<HashMap<&'static str, usize>>>,
 }
 
+#[derive(Default)]
+struct ConnectionCounts {
+    total: u32,
+    by_user: HashMap<i32, u32>,
+}
+
 impl ResourceEvents {
-    pub fn new() -> Self {
+    pub fn new(limits: RuntimeConfig<SseLimits>) -> Self {
         Self {
             sender: broadcast::channel(512).0,
             online: Arc::new(AtomicBool::new(false)),
+            limits,
             connections: Arc::default(),
             active: Arc::default(),
         }
     }
 
-    fn lease(&self, user: i32) -> Option<Lease> {
+    async fn lease(&self, user: i32) -> Option<Lease> {
+        let limits = self.limits.get().await.value;
         let mut connections = self.connections.lock().unwrap_or_else(|e| e.into_inner());
-        if connections.values().sum::<usize>() >= 512
-            || connections.get(&user).copied().unwrap_or(0) >= 8
+        if connections.total >= limits.per_instance
+            || connections.by_user.get(&user).copied().unwrap_or(0) >= limits.per_user
         {
             return None;
         }
-        *connections.entry(user).or_default() += 1;
+        connections.total += 1;
+        *connections.by_user.entry(user).or_default() += 1;
         Some(Lease {
             user,
             connections: self.connections.clone(),
@@ -225,16 +237,17 @@ impl ResourceEvents {
 
 struct Lease {
     user: i32,
-    connections: Arc<Mutex<HashMap<i32, usize>>>,
+    connections: Arc<Mutex<ConnectionCounts>>,
 }
 impl Drop for Lease {
     fn drop(&mut self) {
         let mut connections = self.connections.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(count) = connections.get_mut(&self.user) {
+        if let Some(count) = connections.by_user.get_mut(&self.user) {
             *count -= 1;
             if *count == 0 {
-                connections.remove(&self.user);
+                connections.by_user.remove(&self.user);
             }
+            connections.total -= 1;
         }
     }
 }
@@ -571,7 +584,7 @@ async fn observe(
     if *resource != "system_data" && !events.online.load(Ordering::Acquire) {
         return HttpResponse::ServiceUnavailable().finish();
     }
-    let Some(lease) = events.lease(user.id) else {
+    let Some(lease) = events.lease(user.id).await else {
         return HttpResponse::TooManyRequests()
             .insert_header(("Retry-After", "30"))
             .finish();
@@ -905,7 +918,22 @@ mod tests {
             .await
             .unwrap()
             .get(0);
-        let events = ResourceEvents::new();
+        use crate::runtime_config::{RuntimeSettings, RuntimeSettingsBootstrap};
+        let settings = RuntimeSettings::load(
+            &pool,
+            RuntimeSettingsBootstrap {
+                requests: Default::default(),
+                monitor: Default::default(),
+                automatic_target: Default::default(),
+                dns_follow_up: Default::default(),
+                dns_resolvers: Default::default(),
+                analytics_snapshot: Default::default(),
+                report_mail: Default::default(),
+            },
+        )
+        .await
+        .unwrap();
+        let events = ResourceEvents::new(settings.sse.clone());
         let listener = tokio::spawn(listen_connection(config, events.clone()));
         tokio::time::timeout(Duration::from_secs(5), async {
             while !events.online.load(Ordering::Acquire) {
@@ -1244,7 +1272,7 @@ mod tests {
                 .is_none()
         );
         drop(body);
-        assert!(events.connections.lock().unwrap().is_empty());
+        assert_eq!(events.connections.lock().unwrap().total, 0);
         // Every added stream retains the GET's admin boundary, including snapshot data.
         for (path, resource) in ROUTES {
             if matches!(
@@ -1676,6 +1704,102 @@ mod tests {
                 .await
                 .unwrap()
         );
+        let management = test::init_service(
+            App::new()
+                .app_data(web::Data::new(pool.clone()))
+                .app_data(web::Data::new(settings.clone()))
+                .app_data(web::Data::new(crate::monitor::MonitorHandle::new(
+                    settings.monitor.get().await,
+                    pool.clone(),
+                    String::new(),
+                )))
+                .app_data(web::Data::new(crate::statistics::StatisticsService::new()))
+                .wrap(crate::middlewares::csrfmiddleware::CsrfMiddleware)
+                .wrap(crate::middlewares::smiddleware::AuthMiddleware)
+                .service(crate::handlers::utils::get_runtime_config_h)
+                .service(crate::handlers::utils::save_runtime_config_h),
+        )
+        .await;
+        let uri = "/api/config/runtime/sse";
+        let ordinary_session = Uuid::new_v4().to_string();
+        client.execute(
+            "INSERT INTO session(user_id,token,csrf_token,totp_verify_successful) VALUES($1,$2,$2,TRUE)",
+            &[&owner, &ordinary_session],
+        ).await.unwrap();
+        let denied = test::call_service(
+            &management,
+            test::TestRequest::get()
+                .uri(uri)
+                .cookie(Cookie::new("session", ordinary_session))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(denied.status(), 403);
+        let read = || {
+            test::TestRequest::get()
+                .uri(uri)
+                .cookie(Cookie::new("session", foreign_token.clone()))
+                .to_request()
+        };
+        let initial: serde_json::Value = test::call_and_read_body_json(&management, read()).await;
+        assert_eq!(
+            initial["data"]["document"],
+            serde_json::json!({"per_user": 8, "per_instance": 512})
+        );
+        let update = |per_user, per_instance| {
+            test::TestRequest::post()
+                .uri(uri)
+                .cookie(Cookie::new("session", foreign_token.clone()))
+                .insert_header(("X-CSRF-Token", foreign_token.as_str()))
+                .set_json(serde_json::json!({
+                    "expectedRevision": initial["data"]["revision"],
+                    "document": {"per_user": per_user, "per_instance": per_instance}
+                }))
+                .to_request()
+        };
+        assert_eq!(
+            test::call_service(&management, update(3, 2)).await.status(),
+            400
+        );
+        assert_eq!(
+            test::call_service(&management, update(1, 2)).await.status(),
+            200
+        );
+        assert_eq!(
+            test::call_service(&management, update(2, 2)).await.status(),
+            409
+        );
+        let connect = || {
+            test::TestRequest::get()
+                .uri("/api/data/system-data/events")
+                .cookie(Cookie::new("session", foreign_token.clone()))
+                .to_request()
+        };
+        let open_stream = test::call_service(&app, connect()).await;
+        assert_eq!(open_stream.status(), 200);
+        let saturated = test::call_service(&app, connect()).await;
+        assert_eq!(saturated.status(), 429);
+        assert_eq!(saturated.headers().get("retry-after").unwrap(), "30");
+
+        use clap::Parser;
+        let args =
+            crate::config::Clis::try_parse_from(["networkm", "sse", "set", "--per-user", "2"])
+                .unwrap();
+        let Some(crate::config::ServerCommand::Sse { command }) = args.command else {
+            panic!("expected SSE subcommand");
+        };
+        crate::sse_settings::execute(&pool, &command).await.unwrap();
+        crate::sse_settings::refresh(&pool, &settings.sse)
+            .await
+            .unwrap();
+        let changed: serde_json::Value = test::call_and_read_body_json(&management, read()).await;
+        assert_eq!(
+            changed["data"]["document"],
+            serde_json::json!({"per_user": 2, "per_instance": 2})
+        );
+        assert_eq!(test::call_service(&app, connect()).await.status(), 200);
+        drop(open_stream);
+        drop(management);
         drop(app);
         listener.abort();
         let _ = listener.await;
@@ -1712,13 +1836,51 @@ mod tests {
             None
         );
     }
-    #[test]
-    fn connection_leases_are_bounded_and_released() {
-        let events = ResourceEvents::new();
-        let leases: Vec<_> = (0..8).map(|_| events.lease(1).unwrap()).collect();
-        assert!(events.lease(1).is_none());
-        drop(leases);
-        assert!(events.connections.lock().unwrap().is_empty());
-        assert!(events.lease(1).is_some());
+    #[tokio::test]
+    async fn connection_leases_follow_live_account_and_instance_limits() {
+        let config = RuntimeConfig::new(
+            SseLimits {
+                per_user: 2,
+                per_instance: 3,
+            },
+            1,
+        );
+        let events = ResourceEvents::new(config.clone());
+        let first = events.lease(1).await.unwrap();
+        let second = events.lease(1).await.unwrap();
+        assert!(events.lease(1).await.is_none());
+        let other_user = events.lease(2).await.unwrap();
+        assert!(events.lease(3).await.is_none());
+
+        config
+            .replace(
+                SseLimits {
+                    per_user: 1,
+                    per_instance: 2,
+                },
+                2,
+            )
+            .await;
+        assert_eq!(events.connections.lock().unwrap().total, 3);
+        drop(first);
+        assert!(events.lease(3).await.is_none());
+        drop(other_user);
+        assert!(events.lease(1).await.is_none());
+        let third_user = events.lease(3).await.unwrap();
+
+        config
+            .replace(
+                SseLimits {
+                    per_user: 4,
+                    per_instance: 10,
+                },
+                3,
+            )
+            .await;
+        let extra = events.lease(1).await.unwrap();
+        drop((second, third_user, extra));
+        let connections = events.connections.lock().unwrap();
+        assert_eq!(connections.total, 0);
+        assert!(connections.by_user.is_empty());
     }
 }
