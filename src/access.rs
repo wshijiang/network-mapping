@@ -20,6 +20,7 @@ pub(crate) const AUDITOR: i32 = 4;
 pub(crate) enum Permission {
     ReadResults,
     SearchAllData,
+    AccessAnalysis,
     CreateScan,
     CancelScan,
     RetryScan,
@@ -29,9 +30,10 @@ pub(crate) enum Permission {
 }
 
 impl Permission {
-    const ALL: [Self; 8] = [
+    const ALL: [Self; 9] = [
         Self::ReadResults,
         Self::SearchAllData,
+        Self::AccessAnalysis,
         Self::CreateScan,
         Self::CancelScan,
         Self::RetryScan,
@@ -45,9 +47,18 @@ impl Permission {
         match role {
             USER => matches!(
                 self,
-                ReadResults | SearchAllData | CreateScan | CancelScan | RetryScan | ExportResults
+                ReadResults
+                    | SearchAllData
+                    | AccessAnalysis
+                    | CreateScan
+                    | CancelScan
+                    | RetryScan
+                    | ExportResults
             ),
-            READ_ONLY => matches!(self, ReadResults | SearchAllData | ExportResults),
+            READ_ONLY => matches!(
+                self,
+                ReadResults | SearchAllData | AccessAnalysis | ExportResults
+            ),
             AUDITOR => matches!(self, ReadAudit | ExportAudit),
             _ => false,
         }
@@ -83,7 +94,10 @@ impl Policy {
             permissions: Permission::ALL
                 .into_iter()
                 .filter(|permission| {
-                    *permission != Permission::SearchAllData && permission.grantable_to(role)
+                    !matches!(
+                        permission,
+                        Permission::SearchAllData | Permission::AccessAnalysis
+                    ) && permission.grantable_to(role)
                 })
                 .collect(),
             max_priority: if role == USER { 4 } else { 0 },
@@ -115,7 +129,7 @@ impl Policy {
     pub(crate) fn validate(&mut self, role: i32) -> Result<(), &'static str> {
         use Permission::*;
         if !matches!(role, USER | READ_ONLY | AUDITOR)
-            || self.permissions.len() > 8
+            || self.permissions.len() > 9
             || self.permissions.iter().any(|p| !p.grantable_to(role))
         {
             return Err("角色或权限超出可授予范围");
@@ -324,12 +338,27 @@ impl Access {
         if path == "/api/dashboard/overview" {
             return false;
         }
+        let read = matches!(*method, Method::GET | Method::HEAD);
+        if (read
+            && matches!(
+                path,
+                "/api/analysis/distribution"
+                    | "/api/analysis/discovery-heatmap"
+                    | "/api/analysis/statistics/catalog"
+            ))
+            || (*method == Method::POST
+                && matches!(
+                    path,
+                    "/api/analysis/statistics/query" | "/api/analysis/statistics/details"
+                ))
+        {
+            return self.allows(AccessAnalysis);
+        }
         if self.legacy_user() {
             return !(*method == Method::POST
                 && (matches!(path, "/api/task/create" | "/api/task/create-dns")
                     || resource_route(path, "/api/task/", "/retry")));
         }
-        let read = matches!(*method, Method::GET | Method::HEAD);
         if read
             && matches!(
                 path,
@@ -387,16 +416,13 @@ impl Access {
             if resource_route(path, "/api/task/", "/retry") {
                 return self.allows(RetryScan);
             }
-            return matches!(
-                path,
-                "/api/search/v2"
-                    | "/api/search/statistics"
-                    | "/api/analysis/statistics/query"
-                    | "/api/analysis/statistics/details"
-            ) && self.allows(ReadResults);
+            return matches!(path, "/api/search/v2" | "/api/search/statistics")
+                && self.allows(ReadResults);
         }
         read && ((path == "/api/scanner/list"
-            && (self.allows(ReadResults) || self.allows(CreateScan)))
+            && (self.allows(ReadResults)
+                || self.allows(CreateScan)
+                || self.allows(AccessAnalysis)))
             || (self.allows(ReadResults)
                 && (matches!(
                     path,
@@ -414,9 +440,6 @@ impl Access {
                         | "/api/search/service"
                         | "/api/search/banner"
                         | "/api/search/values"
-                        | "/api/analysis/distribution"
-                        | "/api/analysis/discovery-heatmap"
-                        | "/api/analysis/statistics/catalog"
                 ) || resource_route(path, "/api/task/", "")
                     || resource_route(path, "/api/task/", "/dns-comparison"))))
     }
@@ -617,6 +640,51 @@ mod tests {
                 assert_eq!((policy.max_active_tasks, policy.tasks_per_day), (0, 0));
             }
         }
+    }
+
+    #[test]
+    fn analysis_permission_only_opens_analysis_and_scoped_scanner_list() {
+        let routes = [
+            (Method::GET, "/api/analysis/distribution"),
+            (Method::GET, "/api/analysis/discovery-heatmap"),
+            (Method::GET, "/api/analysis/statistics/catalog"),
+            (Method::POST, "/api/analysis/statistics/query"),
+            (Method::POST, "/api/analysis/statistics/details"),
+        ];
+        for role in [USER, READ_ONLY] {
+            let analyst = scoped(role, vec![Permission::AccessAnalysis]);
+            let reader = scoped(role, vec![Permission::ReadResults]);
+            let mut policy = Policy {
+                permissions: vec![Permission::AccessAnalysis],
+                ..Policy::default()
+            };
+            assert!(policy.validate(role).is_ok());
+            for (method, path) in &routes {
+                assert!(analyst.allows_route(method, path));
+                assert!(!reader.allows_route(method, path));
+            }
+            assert!(analyst.allows_route(&Method::GET, "/api/scanner/list"));
+            for (method, path) in [
+                (Method::POST, "/api/search/v2"),
+                (Method::GET, "/api/task/all"),
+                (Method::POST, "/api/task/create"),
+                (Method::GET, "/api/dashboard/overview"),
+                (Method::GET, "/api/analysis/statistics/cache"),
+            ] {
+                assert!(!analyst.allows_route(&method, path));
+            }
+        }
+        let legacy = Access {
+            role: USER,
+            version: 0,
+            policy: None,
+        };
+        for (method, path) in &routes {
+            assert!(!legacy.allows_route(method, path));
+        }
+        assert!(
+            !scoped(AUDITOR, vec![Permission::AccessAnalysis]).allows(Permission::AccessAnalysis)
+        );
     }
 
     #[test]
