@@ -15,7 +15,11 @@
 | `rpcbind` / `rpcbind_udp` | TCP/111 / UDP/111 | 两种传输的默认候选；确认 RPCbind v4 的 NULL 应答，均记录 `service=rpcbind` |
 | `sql_browser` | UDP/1434 | 默认候选；SSRP 单播响应只保留实例数，不连接返回的端口 |
 | `http3` | UDP/443 | 默认候选，支持自定义端口。验证 QUIC 握手的证书，记录协商的 ALPN `h3` |
+| `quic` | UDP/853（DoQ） | 默认候选。完成证书验证并协商 `doq` 后确认 QUIC 握手 |
+| `dtls` | UDP/5684 等 | 默认候选。完成 DTLS 1.2 握手和证书验证 |
+| `tftp` | UDP/69 | 默认候选。关联随机文件名请求的错误应答，支持服务端切换 UDP 源端口 |
 | `mssql` | TCP/1433 | 默认候选；TDS PRELOGIN 协商记录加密模式，登录和 TLS-first 连接不在本项范围内 |
+| `elasticsearch_transport` | TCP/9300 等 | 默认候选。明文或验证证书的 TLS，按请求 ID 校验两种原生 Transport 握手。结果为 Elasticsearch 兼容 Transport |
 | `ldap` / `ldaps` | TCP/389 / TLS 636 | 默认候选；关联匿名 Root DSE 搜索结果，记录结果码 |
 | `amqp` / `amqps` | TCP/5672 / TLS 5671 | 默认候选；确认 AMQP 0-9-1 的 `Connection.Start` |
 | `dot` | TCP/853 + TLS | 验证证书后进行 DNS 分帧和请求关联 |
@@ -47,9 +51,11 @@
 
 节点必须声明所选协议和足够的探测预算。先升级服务端，再配套升级扫描节点和 IPC 3 Worker，最后升级控制台。显式盘点只执行所选协议的应用层确认。明文 LDAP 返回合法拒绝时仍可确认协议；LDAPS 和 AMQPS 需先完成证书校验。AMQP 范围为 0-9-1。
 
-节点默认采用 `adaptive`。首轮依据端口线索执行应用握手及 Banner/TLS/HTTP(S)，之后每轮向每个待确认端点发送一个剩余候选，确认具体服务后停止，并保留 HTTPS 的 DoH 细分。默认预算为 37，单次探测超时为 10 秒。达到任务阶段期限后，已确认的结果仍可上传，受影响的端点显示「识别未完成」。`standard` 使用端口映射，`exhaustive` 批量尝试全部自动候选。
+节点默认采用 `adaptive`。首轮依据端口线索执行应用握手及 Banner/TLS/HTTP(S)，之后每轮向每个待确认端点发送一个剩余候选，确认具体服务后停止，并保留 HTTPS 的 DoH 细分。默认预算为 38，单次探测超时为 10 秒。达到任务阶段期限后，已确认的结果仍可上传，受影响的端点显示「识别未完成」。`standard` 使用端口映射，`exhaustive` 批量尝试全部自动候选。
 
-先升级服务端，再升级扫描节点和配套 Worker。服务端会给未手动改动的在用默认配置更新单次超时。节点上报支持 37 个探针后，服务端才把这类配置的默认预算从 8 提高到 37。管理员保存过的配置按该修订生效，可在控制台修改现有预算和目标超时字段。
+先升级服务端，再升级扫描节点和配套 Worker。服务端按节点上报的最大探针数，将系统默认配置的预算提高到 37 或 38。管理员保存过的配置按对应修订执行，可在控制台修改预算和目标超时。
+
+Elasticsearch 兼容 Transport 可在任意任务 TCP 端口参与自动回退。定向任务使用 `required_services: ["elasticsearch_transport"]`。可设置 `server_name` 和 `tls_ca_pem` 验证 TLS，任务未配置客户端证书时，需要双向 TLS 的服务可能无法确认。该识别只发起 Transport 握手，版本字段表示线协议版本。
 
 ```json
 {
@@ -65,7 +71,7 @@ TLS 的 `server_name` 仅控制 Host/SNI 与证书名校验，实际连接固定
 
 ## UDP 主动任务
 
-UDP 使用 plan v2 和上传协议 3，与 TCP 分开创建任务。服务端启动初始化更新任务 profile 约束，升级部署须同步程序随附的数据库初始化 SQL。`udp_inventory` 默认选择 DNS、EtherNet/IP、BACnet/IP、SNMPv3、CoAP、RPCbind v4、SQL Browser 和 HTTP/3，经典 BACnet/IP 仅适用于 IPv4。控制台可调整协议勾选，通过 API 则使用 `required_services` 传入所需协议。预览、创建、调度与恢复共用保存的协议列表。目标限 256 个单播地址和 32 个明确端口。
+UDP 使用 plan v2 和上传协议 3，与 TCP 分开创建任务。服务端启动初始化更新任务 profile 约束，升级部署须同步程序随附的数据库初始化 SQL。`udp_inventory` 默认选择 DNS、EtherNet/IP、BACnet/IP、SNMPv3、CoAP、RPCbind v4、SQL Browser、HTTP/3、QUIC、DTLS 和 TFTP。经典 BACnet/IP 仅适用于 IPv4。控制台可调整协议勾选，通过 API 则使用 `required_services` 传入所需协议。预览、创建、调度与恢复共用保存的协议列表。目标限 256 个单播地址和 32 个明确端口。
 
 配套更新的扫描节点在每个 IP 与 UDP 端口上按协议列表顺序探测。收到首个有效且匹配的响应后记录该服务，跳过该端点的剩余协议。当前协议未确认时继续尝试下一适用协议。控制台按列表显示顺序提交，API 中 `required_services` 的顺序就是探测优先级。
 
@@ -85,7 +91,7 @@ UDP 使用 plan v2 和上传协议 3，与 TCP 分开创建任务。服务端启
 }
 ```
 
-HTTP/3 可使用同一默认协议列表在自定义端口探测。证书签给域名时，提供 TLS 服务名。可用 `tls_ca_pem` 追加公开 CA。握手连接固定到任务 IP 和端口，且不发送 HTTP 请求。
+HTTP/3、QUIC、DTLS 和 TFTP 同样支持任务内的自定义 UDP 端口。证书签给域名时，使用 `server_name` 配置 TLS 服务名，可用 `tls_ca_pem` 追加公开 CA。QUIC 仅记录 `h3` 或 `doq` 的证书验证握手，DTLS 仅确认通过证书验证的 DTLS 1.2。TFTP 只关联同一目标 IP 返回的错误应答，不继续传输。
 
 ```json
 {
@@ -95,7 +101,7 @@ HTTP/3 可使用同一默认协议列表在自定义端口探测。证书签给�
 }
 ```
 
-部署顺序为服务端、扫描节点和配套 IPC 3 Worker、控制台。新建默认 UDP 任务要求节点上报 `http3` 及其余七个默认协议，并允许每端点至少八次探测。已有任务继续使用各自保存的列表。各协议可单独选择以缩小任务范围。新增协议沿用原有上传和存储格式。
+部署顺序为服务端、扫描节点和配套 IPC 3 Worker、控制台。新建默认 UDP 任务要求节点上报全部 11 个默认协议，并允许每端点至少 11 次探测。已有任务继续使用各自保存的列表。各协议可单独选择以缩小任务范围。新增协议沿用原有上传和存储格式。
 
 主动任务串行执行，受阶段累计期限、每目标超时、取消及速率限制。探测次数上限为节点配置与 5 次/秒中较小值。基于单个 UDP 请求的探针最多接收 32 个不匹配报文，每报文最多 8192 字节。HTTP/3 每次探测最多发送 32 个 QUIC 数据报。一个目标/端口完成后保存 ACK 检查点，恢复从下一端点继续。无有效响应时，端点保持未确认。
 

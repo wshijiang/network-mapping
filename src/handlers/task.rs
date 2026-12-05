@@ -3459,13 +3459,17 @@ mod tests {
                 "rpcbind_udp",
                 "sql_browser",
                 "http3",
+                "quic",
+                "dtls",
+                "tftp",
+                "elasticsearch_transport",
                 "mssql",
                 "rpcbind",
             ]
             .map(String::from)
             .to_vec(),
             max_service_probes: 5,
-            max_supported_service_probes: 37,
+            max_supported_service_probes: 38,
         };
         assert!(valid.validate().is_ok());
 

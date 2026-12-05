@@ -4,6 +4,8 @@
 
 ## 未发布
 
+- **扩展传输协议任务** UDP 默认协议增加 `quic`、`dtls`、`tftp`。服务端支持 Elasticsearch 兼容 Transport 定向盘点，为支持 38 个候选的节点更新系统默认探测预算。[部署说明](SERVICE_PROTOCOLS.md)
+
 - **HTTP/3 UDP 任务** 默认候选加入 `http3`，预览与调度检查节点能力。包含 HTTP/3 的 UDP 任务可配置 TLS 服务名和公开 CA。[任务说明](SERVICE_PROTOCOLS.md#udp-主动任务)
 
 - **服务识别默认配置** TCP 自动候选预算和配置上限更新为 37，单次探测默认 10 秒。未被管理员修改的既有默认配置按节点能力更新并写入配置历史。[使用与升级](SERVICE_PROTOCOLS.md#tcp-任务)

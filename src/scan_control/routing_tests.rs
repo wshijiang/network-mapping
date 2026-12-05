@@ -1598,10 +1598,10 @@ async fn native_service_creation_and_preview_agree_on_node_capabilities() {
     drop(c);
     // Omitting UDP requirements must normalize the same protocol set for the
     // preview, selected-node creation and the persisted recovery plan.
-    for budget in [7_i32, 8] {
+    for budget in [10_i32, 11] {
         f.pool.get().await.unwrap().execute(
             "UPDATE scanner_info SET scan_capabilities=$2 WHERE scanner_id=$1",
-            &[&scanner.to_string(), &json!({"profiles":["udp_inventory"],"max_service_probes":budget,"service_protocols":["dns_udp","enip_udp","bacnet","snmp","coap","rpcbind_udp","sql_browser","http3"]})]
+            &[&scanner.to_string(), &json!({"profiles":["udp_inventory"],"max_service_probes":budget,"service_protocols":["dns_udp","enip_udp","bacnet","snmp","coap","rpcbind_udp","sql_browser","http3","quic","dtls","tftp"]})]
         ).await.unwrap();
         let response = test::call_service(
             &app,
@@ -1617,13 +1617,13 @@ async fn native_service_creation_and_preview_agree_on_node_capabilities() {
         let data: Value = test::read_body_json(response).await;
         assert_eq!(
             data["data"]["candidates"].as_array().unwrap().len(),
-            usize::from(budget == 8)
+            usize::from(budget == 11)
         );
         let response = test::call_service(&app, test::TestRequest::post().uri("/api/task/create")
             .set_json(json!({"ip":"192.0.2.1","port":"8443","level":1,"scan_profile":"udp_inventory","dispatch_mode":"selected","scanner_ids":[scanner],"service_probe_options":{"server_name":"web.example"}})).to_request()).await;
         assert_eq!(
             response.status(),
-            if budget == 8 {
+            if budget == 11 {
                 StatusCode::OK
             } else {
                 StatusCode::BAD_REQUEST
@@ -1652,7 +1652,10 @@ async fn native_service_creation_and_preview_agree_on_node_capabilities() {
             "coap",
             "rpcbind_udp",
             "sql_browser",
-            "http3"
+            "http3",
+            "quic",
+            "dtls",
+            "tftp"
         ])
     );
     assert_eq!(plan["service_probe_options"]["server_name"], "web.example");

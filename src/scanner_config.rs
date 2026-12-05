@@ -24,7 +24,8 @@ pub fn default_service_runtime() -> u64 {
     1800
 }
 
-pub(crate) const MAX_SERVICE_PROBES: usize = 37;
+pub(crate) const MAX_SERVICE_PROBES: usize = 38;
+const PREVIOUS_SERVICE_PROBE_BUDGET: i32 = 37;
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct ScannerRuntimeConfig {
@@ -462,17 +463,18 @@ where
 {
     let document = serde_json::to_value(ScannerRuntimeConfig::default())
         .expect("default scanner configuration must serialize");
-    let mut legacy_document = document.clone();
-    legacy_document["service_detection"]["max_probes_per_endpoint"] = json!(8);
     let supported_budget = MAX_SERVICE_PROBES as i32;
     client
         .execute(
             "INSERT INTO scanner_runtime_configuration (scanner_id, document) \
-         SELECT scanner_id, CASE WHEN COALESCE((scan_capabilities->>'max_supported_service_probes')::int, 0) >= $4 \
-                                THEN $2::jsonb ELSE $3::jsonb END \
+         SELECT scanner_id, jsonb_set($2::jsonb, '{service_detection,max_probes_per_endpoint}', \
+                    to_jsonb(CASE \
+                        WHEN COALESCE((scan_capabilities->>'max_supported_service_probes')::int, 0) >= $3 THEN $3::int \
+                        WHEN COALESCE((scan_capabilities->>'max_supported_service_probes')::int, 0) >= $4 THEN $4::int \
+                        ELSE 8 END)) \
          FROM scanner_info WHERE scanner_id = $1 AND deleted_at IS NULL \
          ON CONFLICT (scanner_id) DO NOTHING;",
-            &[&scanner_id, &document, &legacy_document, &supported_budget],
+            &[&scanner_id, &document, &supported_budget, &PREVIOUS_SERVICE_PROBE_BUDGET],
         )
         .await?;
     client.execute(
@@ -508,10 +510,13 @@ where
         )
         .await?;
     client.execute(
-        "WITH defaults AS (
+        "WITH budgets AS (
              SELECT c.scanner_id, c.revision,
-                    COALESCE((s.scan_capabilities->>'max_supported_service_probes')::int, 0) >= $2
-                    AND c.document #> '{service_detection,max_probes_per_endpoint}' = '8'::jsonb AS raise_budget,
+                    CASE
+                        WHEN COALESCE((s.scan_capabilities->>'max_supported_service_probes')::int, 0) >= $2 THEN $2::int
+                        WHEN COALESCE((s.scan_capabilities->>'max_supported_service_probes')::int, 0) >= $3 THEN $3::int
+                        ELSE 8 END AS supported_budget,
+                    (c.document #>> '{service_detection,max_probes_per_endpoint}')::int AS current_budget,
                     c.document #> '{service_detection,target_timeout_seconds}' = '15'::jsonb AS shorten_timeout
              FROM scanner_runtime_configuration c
              JOIN scanner_info s USING (scanner_id)
@@ -519,10 +524,12 @@ where
              WHERE c.scanner_id = $1 AND c.updated_by_user_id IS NULL AND r.changed_by_user_id IS NULL
                AND r.document = c.document
                AND r.change_reason IN ('initial defaults', 'enable JARM for initial defaults', 'update service detection defaults')
+         ), defaults AS (
+             SELECT *, current_budget IN (8, $3) AND current_budget < supported_budget AS raise_budget FROM budgets
          ), upgraded AS (
              UPDATE scanner_runtime_configuration c SET
                document = jsonb_set(jsonb_set(c.document, '{service_detection,max_probes_per_endpoint}',
-                 CASE WHEN d.raise_budget THEN to_jsonb($2::int) ELSE c.document #> '{service_detection,max_probes_per_endpoint}' END),
+                 CASE WHEN d.raise_budget THEN to_jsonb(d.supported_budget) ELSE c.document #> '{service_detection,max_probes_per_endpoint}' END),
                  '{service_detection,target_timeout_seconds}',
                  CASE WHEN d.shorten_timeout THEN '10'::jsonb ELSE c.document #> '{service_detection,target_timeout_seconds}' END),
                revision = c.revision + 1, updated_at = NOW()
@@ -532,7 +539,7 @@ where
          ) INSERT INTO scanner_runtime_configuration_revision
            (scanner_id, revision, schema_version, document, change_reason)
          SELECT scanner_id, revision, schema_version, document, 'update service detection defaults' FROM upgraded;",
-        &[&scanner_id, &supported_budget],
+        &[&scanner_id, &supported_budget, &PREVIOUS_SERVICE_PROBE_BUDGET],
     ).await?;
     Ok(())
 }
