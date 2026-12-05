@@ -61,6 +61,11 @@ pub async fn placement_preview(
         || input.targets.len() > 100
         || input.targets.iter().any(|t| t.len() > 253)
         || plan.is_err()
+        || crate::scan_control::creation::validate_tcp_inventory_ports(
+            &input.required_services,
+            &input.port,
+        )
+        .is_err()
         || crate::scan_control::creation::validate_udp_targets(
             &profile,
             &input.targets,
