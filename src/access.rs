@@ -575,6 +575,15 @@ pub(crate) async fn ensure_scan_authorized<C: GenericClient + Sync>(
     owner: i32,
     version: Option<i64>,
 ) -> Result<(), UpdateError> {
+    ensure_scan_batch_authorized(client, owner, version, 1).await
+}
+
+pub(crate) async fn ensure_scan_batch_authorized<C: GenericClient + Sync>(
+    client: &C,
+    owner: i32,
+    version: Option<i64>,
+    task_count: i64,
+) -> Result<(), UpdateError> {
     let row = client.query_opt(
         "SELECT access_policy FROM users WHERE id=$1 AND deleted_at IS NULL AND disabled_at IS NULL
          AND (role=0 AND $2::BIGINT IS NULL OR NOT limit_login AND (
@@ -597,9 +606,11 @@ pub(crate) async fn ensure_scan_authorized<C: GenericClient + Sync>(
             &[&owner],
         ).await?;
         if (policy.max_active_tasks > 0
-            && usage.get::<_, i64>("active") >= i64::from(policy.max_active_tasks))
+            && usage.get::<_, i64>("active").saturating_add(task_count)
+                > i64::from(policy.max_active_tasks))
             || (policy.tasks_per_day > 0
-                && usage.get::<_, i64>("daily") >= i64::from(policy.tasks_per_day))
+                && usage.get::<_, i64>("daily").saturating_add(task_count)
+                    > i64::from(policy.tasks_per_day))
         {
             return Err(UpdateError::Quota);
         }
@@ -753,6 +764,9 @@ mod tests {
             assert!(!access.allows_route(&Method::GET, "/api/dashboard/overview"));
         }
         assert!(scoped(ADMIN, vec![]).allows_route(&Method::GET, "/api/dashboard/overview"));
+    }
+
+    #[test]
     fn resource_streams_inherit_the_corresponding_read_policy() {
         let reader = scoped(READ_ONLY, vec![Permission::ReadResults]);
         let task = Uuid::new_v4();
@@ -1003,6 +1017,13 @@ mod tests {
             .unwrap();
         let existing = load(&client, Target::Id(2)).await.unwrap();
         assert_eq!(existing.policy.unwrap().profiles, ["port_only"]);
+        ensure_scan_batch_authorized(&client, 2, Some(grant.version), 1)
+            .await
+            .unwrap();
+        assert!(matches!(
+            ensure_scan_batch_authorized(&client, 2, Some(grant.version), 2).await,
+            Err(UpdateError::Quota)
+        ));
         let default_policy = serde_json::to_value(Policy::for_new_user(USER).unwrap()).unwrap();
         client.execute(
             "INSERT INTO users(id,username,password,role,access_policy) VALUES (4,'new-owner','unused',2,$1)",
