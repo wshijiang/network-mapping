@@ -38,6 +38,8 @@ pub(crate) async fn current(req: HttpRequest) -> HttpResponse {
         .json(json!({"success":true,"data":{
             "role":access.role,
             "read_results":access.allows(ReadResults),
+            "search_all_data":access.allows(SearchAllData),
+            "read_all_assets":access.allows(ReadAllAssets),
             "access_analysis":access.allows(AccessAnalysis),
             "create_scan":access.allows(CreateScan),
             "cancel_scan":access.allows(CancelScan),

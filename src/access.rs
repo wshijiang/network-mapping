@@ -20,6 +20,7 @@ pub(crate) const AUDITOR: i32 = 4;
 pub(crate) enum Permission {
     ReadResults,
     SearchAllData,
+    ReadAllAssets,
     AccessAnalysis,
     CreateScan,
     CancelScan,
@@ -30,9 +31,10 @@ pub(crate) enum Permission {
 }
 
 impl Permission {
-    const ALL: [Self; 9] = [
+    const ALL: [Self; 10] = [
         Self::ReadResults,
         Self::SearchAllData,
+        Self::ReadAllAssets,
         Self::AccessAnalysis,
         Self::CreateScan,
         Self::CancelScan,
@@ -49,6 +51,7 @@ impl Permission {
                 self,
                 ReadResults
                     | SearchAllData
+                    | ReadAllAssets
                     | AccessAnalysis
                     | CreateScan
                     | CancelScan
@@ -57,7 +60,7 @@ impl Permission {
             ),
             READ_ONLY => matches!(
                 self,
-                ReadResults | SearchAllData | AccessAnalysis | ExportResults
+                ReadResults | SearchAllData | ReadAllAssets | AccessAnalysis | ExportResults
             ),
             AUDITOR => matches!(self, ReadAudit | ExportAudit),
             _ => false,
@@ -96,7 +99,9 @@ impl Policy {
                 .filter(|permission| {
                     !matches!(
                         permission,
-                        Permission::SearchAllData | Permission::AccessAnalysis
+                        Permission::SearchAllData
+                            | Permission::ReadAllAssets
+                            | Permission::AccessAnalysis
                     ) && permission.grantable_to(role)
                 })
                 .collect(),
@@ -129,7 +134,7 @@ impl Policy {
     pub(crate) fn validate(&mut self, role: i32) -> Result<(), &'static str> {
         use Permission::*;
         if !matches!(role, USER | READ_ONLY | AUDITOR)
-            || self.permissions.len() > 9
+            || self.permissions.len() > 10
             || self.permissions.iter().any(|p| !p.grantable_to(role))
         {
             return Err("角色或权限超出可授予范围");
@@ -183,6 +188,9 @@ impl Policy {
         }
         if self.permissions.contains(&SearchAllData) && !self.permissions.contains(&ReadResults) {
             return Err("访问所有测绘数据需要读取结果权限");
+        }
+        if self.permissions.contains(&ReadAllAssets) && !self.permissions.contains(&ReadResults) {
+            return Err("访问所有资产详情需要读取结果权限");
         }
         if self.permissions.contains(&ExportResults) && !self.permissions.contains(&ReadResults) {
             return Err("导出结果需要读取结果权限");
@@ -685,6 +693,26 @@ mod tests {
         assert!(
             !scoped(AUDITOR, vec![Permission::AccessAnalysis]).allows(Permission::AccessAnalysis)
         );
+    }
+
+    #[test]
+    fn global_asset_detail_grant_is_independent_and_requires_results_access() {
+        use Permission::*;
+        for role in [USER, READ_ONLY] {
+            let mut policy = Policy {
+                permissions: vec![ReadAllAssets],
+                ..Policy::default()
+            };
+            assert!(policy.validate(role).is_err());
+            policy.permissions.push(ReadResults);
+            assert!(policy.validate(role).is_ok());
+            let access = scoped(role, policy.permissions);
+            assert!(access.allows(ReadAllAssets));
+            assert!(!access.allows(SearchAllData));
+            assert!(!access.allows(ExportResults));
+            assert!(!access.allows_route(&Method::POST, "/api/task/create"));
+        }
+        assert!(!scoped(AUDITOR, vec![ReadAllAssets]).allows(ReadAllAssets));
     }
 
     #[test]
