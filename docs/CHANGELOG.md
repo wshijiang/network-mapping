@@ -4,6 +4,8 @@
 
 ## 未发布
 
+- **UDP 任务使用说明** 补充协议顺序及首个匹配的行为。升级配套扫描节点后，每个 UDP 端点确认首个服务即结束该端点的探测。[任务说明](SERVICE_PROTOCOLS.md#udp-主动任务)
+
 - **LDAP 与 AMQP 资产盘点** 预览和创建支持显式选择 LDAP、LDAPS、AMQP 和 AMQPS，并按节点能力、明确 TCP 端口和探测预算调度。[任务示例](SERVICE_PROTOCOLS.md#tcp-任务)
 
 - **OpenSearch REST 技术栈** Web 规则修订 8 从已有 HTTP/HTTPS 响应识别 OpenSearch，支持 `tech = opensearch` 和版本查询。[识别与历史回填](WEB_DETECTION.md#elasticsearch-与-opensearch-rest)
