@@ -442,7 +442,9 @@ pub fn required_stage_engine_gate(scanner_alias: &str, plan_expr: &str) -> Strin
         )
     };
     format!(
-        "AND NOT EXISTS ( \
+        "AND (COALESCE(({plan_expr})::jsonb->>'version','1') <> '3' \
+         OR COALESCE({scanner_alias}.scan_capabilities->'plan_versions','[]'::jsonb) @> '[3]'::jsonb) \
+         AND NOT EXISTS ( \
          SELECT 1 FROM jsonb_array_elements(COALESCE(({plan_expr})::jsonb->'stages','[]'::jsonb)) AS nm_required_stage \
          WHERE COALESCE((nm_required_stage->>'required')::BOOLEAN, FALSE) AND ( \
          (nm_required_stage->>'type' = 'vulnerability_detection' AND NOT {nuclei}) \

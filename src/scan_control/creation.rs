@@ -107,11 +107,119 @@ pub struct CreateTask {
     #[serde(default)]
     pub required_services: Vec<String>,
     #[serde(default)]
+    pub inventory: Option<TransportInventory>,
+    #[serde(default)]
     pub service_probe_options: ServiceProbeOptions,
     /// Per-task override of the web content enrichment switch (favicon / JS /
     /// landing body). None keeps the scanner runtime configuration default.
     #[serde(default)]
     pub web_content_enabled: Option<bool>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TransportInventory {
+    #[serde(default)]
+    pub tcp_services: Vec<String>,
+    pub udp: Option<UdpInventory>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct UdpInventory {
+    pub ports: String,
+    pub services: Vec<String>,
+    #[serde(default = "skip_open_tcp")]
+    pub skip_open_tcp: bool,
+}
+
+fn skip_open_tcp() -> bool {
+    true
+}
+
+const TCP_PROBES: [&str; 38] = [
+    "modbus",
+    "enip",
+    "s7",
+    "opcua",
+    "dns",
+    "vnc",
+    "dot",
+    "doh",
+    "banner",
+    "tls",
+    "http",
+    "https",
+    "ssh",
+    "ftp",
+    "telnet",
+    "smtp",
+    "pop3",
+    "imap",
+    "redis",
+    "mysql",
+    "postgres",
+    "mongodb",
+    "mqtt",
+    "mqtts",
+    "smb",
+    "rdp",
+    "memcached",
+    "smtps",
+    "ftps",
+    "pop3s",
+    "imaps",
+    "mssql",
+    "rpcbind",
+    "ldap",
+    "ldaps",
+    "amqp",
+    "amqps",
+    "elasticsearch_transport",
+];
+
+impl TransportInventory {
+    pub fn build_plan(
+        &self,
+        profile: &str,
+        required_services: &[String],
+        options: &ServiceProbeOptions,
+        targets: &[String],
+    ) -> Result<Value, &'static str> {
+        if profile != "service_inventory"
+            || !required_services.is_empty()
+            || (self.tcp_services.is_empty() && self.udp.is_none())
+            || self.tcp_services.len() > TCP_PROBES.len()
+            || self
+                .tcp_services
+                .iter()
+                .collect::<std::collections::HashSet<_>>()
+                .len()
+                != self.tcp_services.len()
+            || self
+                .tcp_services
+                .iter()
+                .any(|name| !TCP_PROBES.contains(&name.as_str()))
+        {
+            return Err("invalid transport inventory");
+        }
+        let mut plan = build_service_scan_plan_with_options(profile, &[], options)?;
+        plan["version"] = serde_json::json!(3);
+        plan["tcp_services"] = serde_json::json!(self.tcp_services);
+        if let Some(udp) = &self.udp {
+            validate_udp_targets("udp_inventory", targets, &udp.ports)?;
+            if udp.services.is_empty() {
+                return Err("select at least one UDP service");
+            }
+            let udp_plan = build_service_scan_plan("udp_inventory", &udp.services)?;
+            plan["required_services"] = udp_plan["required_services"].clone();
+            plan["udp_inventory"] = serde_json::json!({
+                "ports": udp.ports,
+                "skip_open_tcp": udp.skip_open_tcp,
+            });
+        }
+        Ok(plan)
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
@@ -346,6 +454,30 @@ pub(crate) fn validate_tcp_inventory_ports(
 #[cfg(test)]
 mod service_plan_tests {
     use super::*;
+
+    #[test]
+    fn mixed_service_inventory_keeps_udp_ports_and_tcp_filter_separate() {
+        let input: TransportInventory = serde_json::from_value(serde_json::json!({
+            "tcp_services": ["ssh"],
+            "udp": {"ports": "53,443", "services": ["dns_udp", "http3"]}
+        }))
+        .unwrap();
+        let targets = ["192.0.2.1".to_owned()];
+        let build = |profile, targets: &[String]| {
+            input.build_plan(profile, &[], &Default::default(), targets)
+        };
+        let plan = build("service_inventory", &targets).unwrap();
+        assert_eq!(plan["version"], 3);
+        assert_eq!(plan["tcp_services"], serde_json::json!(["ssh"]));
+        assert_eq!(
+            plan["required_services"],
+            serde_json::json!(["dns_udp", "http3"])
+        );
+        assert_eq!(plan["udp_inventory"]["ports"], "53,443");
+        assert_eq!(plan["udp_inventory"]["skip_open_tcp"], true);
+        assert!(build("service_inventory", &["192.0.0.0/16".into()]).is_err());
+        assert!(build("vulnerability_scan", &targets).is_err());
+    }
 
     #[test]
     fn extended_tcp_inventory_requires_selected_protocols_and_explicit_ports() {

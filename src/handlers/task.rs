@@ -730,7 +730,7 @@ async fn load_execution_results_from_elasticsearch(
         let mut body = json!({
             "size": 1000,
             "query": {"term": {"execution_id": execution_id}},
-            "sort": [{"ip": "asc"}, {"port": "asc"}]
+            "sort": [{"ip": "asc"}, {"port": "asc"}, {"protocol": "asc"}]
         });
         if let Some(value) = search_after.clone() {
             body.as_object_mut()
@@ -2240,11 +2240,26 @@ pub(crate) async fn create_task(
             "message": "DNS scan profiles require the domain task endpoint"
         }));
     }
-    let mut scan_plan = match crate::scan_control::creation::build_service_scan_plan_with_options(
-        &scan_profile,
-        &create_data.required_services,
-        &create_data.service_probe_options,
-    ) {
+    let targets = task_info
+        .ip
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>();
+    let plan = if let Some(inventory) = &create_data.inventory {
+        inventory.build_plan(
+            &scan_profile,
+            &create_data.required_services,
+            &create_data.service_probe_options,
+            &targets,
+        )
+    } else {
+        crate::scan_control::creation::build_service_scan_plan_with_options(
+            &scan_profile,
+            &create_data.required_services,
+            &create_data.service_probe_options,
+        )
+    };
+    let mut scan_plan = match plan {
         Ok(plan) => plan,
         Err(message) => {
             return HttpResponse::BadRequest()
@@ -2263,11 +2278,7 @@ pub(crate) async fn create_task(
     }
     if let Err(message) = crate::scan_control::creation::validate_udp_targets(
         &scan_profile,
-        &task_info
-            .ip
-            .iter()
-            .map(ToString::to_string)
-            .collect::<Vec<_>>(),
+        &targets,
         &create_data.port,
     ) {
         return HttpResponse::BadRequest()
@@ -2299,6 +2310,19 @@ pub(crate) async fn create_task(
                 !policy.allows_dispatch(&dispatch_mode, &create_data.scanner_ids)
                     || (!create_data.port.is_empty()
                         && !crate::scan_control::target::check_port(&create_data.port))
+                    || create_data
+                        .inventory
+                        .as_ref()
+                        .and_then(|inventory| inventory.udp.as_ref())
+                        .is_some_and(|udp| {
+                            !policy.allows_targets(
+                                &task_info.ip,
+                                &[],
+                                "udp_inventory",
+                                create_data.level as u8,
+                                &udp.ports,
+                            )
+                        })
                     || !policy.allows_targets(
                         &task_info.ip,
                         &[],
