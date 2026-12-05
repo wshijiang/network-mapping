@@ -15,8 +15,8 @@
 | `rpcbind` / `rpcbind_udp` | TCP/111 / UDP/111 | 两种传输的默认候选；确认 RPCbind v4 的 NULL 应答，均记录 `service=rpcbind` |
 | `sql_browser` | UDP/1434 | 默认候选；SSRP 单播响应只保留实例数，不连接返回的端口 |
 | `mssql` | TCP/1433 | 默认候选；TDS PRELOGIN 协商记录加密模式，登录和 TLS-first 连接不在本项范围内 |
-| `ldap` / `ldaps` | TCP/389 / TLS 636 | 显式选用；关联匿名 Root DSE 搜索结果，记录结果码 |
-| `amqp` / `amqps` | TCP/5672 / TLS 5671 | 显式选用；确认 AMQP 0-9-1 的 `Connection.Start` |
+| `ldap` / `ldaps` | TCP/389 / TLS 636 | 默认候选；关联匿名 Root DSE 搜索结果，记录结果码 |
+| `amqp` / `amqps` | TCP/5672 / TLS 5671 | 默认候选；确认 AMQP 0-9-1 的 `Connection.Start` |
 | `dot` | TCP/853 + TLS | 验证证书后进行 DNS 分帧和请求关联 |
 | `doh` | TCP/443 + HTTPS | 默认 POST `/dns-query`，校验 200、媒体类型及 DNS 正文；关闭重定向、代理继承和自动重试 |
 | `vnc` | TCP/5900 等 | 只接收合法 RFB 003.003 / 003.007 / 003.008 问候，不认证或进入桌面 |
@@ -46,7 +46,9 @@
 
 节点必须声明所选协议和足够的探测预算。先升级服务端，再配套升级扫描节点和 IPC 3 Worker，最后升级控制台。显式盘点只执行所选协议的应用层确认。明文 LDAP 返回合法拒绝时仍可确认协议；LDAPS 和 AMQPS 需先完成证书校验。AMQP 范围为 0-9-1。
 
-节点默认采用 adaptive：按端口线索执行应用握手及 Banner/TLS/HTTP(S)，再用剩余预算回退；工业 TCP 502/44818/102/4840、DNS/DoT、VNC、MQTT/MQTTS 均有端口映射。HTTPS 常用端口会尝试 DoH；非标准端口发现 HTTPS 后，预算允许时细分 DoH，合法完整 RFB 问候可直接确认 VNC。standard 保留端口优先探测（HTTPS 同时确认 DoH），exhaustive 尝试所有默认 TCP 候选模块，包括工业协议。非标准端口覆盖受策略、预算和期限限制，不保证每个端点都执行全部握手。
+节点默认采用 `adaptive`。首轮依据端口线索执行应用握手及 Banner/TLS/HTTP(S)，之后每轮向每个待确认端点发送一个剩余候选，确认具体服务后停止，并保留 HTTPS 的 DoH 细分。默认预算为 37，单次探测超时为 10 秒。达到任务阶段期限后，已确认的结果仍可上传，受影响的端点显示「识别未完成」。`standard` 使用端口映射，`exhaustive` 批量尝试全部自动候选。
+
+先升级服务端，再升级扫描节点和配套 Worker。服务端会给未手动改动的在用默认配置更新单次超时。节点上报支持 37 个探针后，服务端才把这类配置的默认预算从 8 提高到 37。管理员保存过的配置按该修订生效，可在控制台修改现有预算和目标超时字段。
 
 ```json
 {

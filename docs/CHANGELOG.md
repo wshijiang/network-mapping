@@ -4,6 +4,8 @@
 
 ## 未发布
 
+- **服务识别默认配置** TCP 自动候选预算和配置上限更新为 37，单次探测默认 10 秒。未被管理员修改的既有默认配置按节点能力更新并写入配置历史。[使用与升级](SERVICE_PROTOCOLS.md#tcp-任务)
+
 - **扩展服务盘点** 创建、预览及调度纳入新增 UDP 默认候选 SNMPv3、CoAP、RPCbind v4 与 SQL Browser，并支持 TCP 盘点中的 TDS 和 RPCbind。[协议矩阵](SERVICE_PROTOCOLS.md#支持矩阵)
 
 - **UDP 任务使用说明** 补充协议顺序及首个匹配的行为。升级配套扫描节点后，每个 UDP 端点确认首个服务即结束该端点的探测。[任务说明](SERVICE_PROTOCOLS.md#udp-主动任务)

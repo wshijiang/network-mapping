@@ -420,6 +420,8 @@ pub struct ScannerScanCapabilities {
     service_protocols: Vec<String>,
     #[serde(default)]
     max_service_probes: u16,
+    #[serde(default)]
+    max_supported_service_probes: u16,
 }
 
 impl Default for ScannerScanCapabilities {
@@ -431,6 +433,7 @@ impl Default for ScannerScanCapabilities {
             explicit_dns_resolvers: false,
             service_protocols: vec![],
             max_service_probes: 0,
+            max_supported_service_probes: 0,
         }
     }
 }
@@ -439,7 +442,7 @@ impl ScannerScanCapabilities {
     fn validate(&self) -> Result<(), &'static str> {
         use crate::scan_control::creation::{TCP_INVENTORY_ONLY_SERVICES, UDP_INVENTORY_SERVICES};
 
-        if self.max_service_probes > 32
+        if usize::from(self.max_service_probes) > crate::scanner_config::MAX_SERVICE_PROBES
             || self.service_protocols.len()
                 > 12 + UDP_INVENTORY_SERVICES.len() + TCP_INVENTORY_ONLY_SERVICES.len()
             || self.service_protocols.iter().any(|s| {
@@ -3461,6 +3464,7 @@ mod tests {
             .map(String::from)
             .to_vec(),
             max_service_probes: 5,
+            max_supported_service_probes: 37,
         };
         assert!(valid.validate().is_ok());
 
@@ -3471,6 +3475,7 @@ mod tests {
             explicit_dns_resolvers: false,
             service_protocols: vec![],
             max_service_probes: 0,
+            max_supported_service_probes: 0,
         };
         assert!(invalid.validate().is_err());
     }
