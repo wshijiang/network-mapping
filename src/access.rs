@@ -108,7 +108,7 @@ impl Policy {
         self.profiles.dedup();
     }
 
-    fn validate(&mut self, role: i32) -> Result<(), &'static str> {
+    pub(crate) fn validate(&mut self, role: i32) -> Result<(), &'static str> {
         use Permission::*;
         if !matches!(role, USER | READ_ONLY | AUDITOR)
             || self.permissions.len() > 7
@@ -168,6 +168,20 @@ impl Policy {
         }
         if self.permissions.contains(&ExportAudit) && !self.permissions.contains(&ReadAudit) {
             return Err("导出审计需要读取审计权限");
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn validate_scanners<C: GenericClient + Sync>(
+        &self,
+        client: &C,
+    ) -> Result<(), UpdateError> {
+        if !self.scanners.is_empty() {
+            let ids: Vec<String> = self.scanners.iter().map(ToString::to_string).collect();
+            let found = client.query("SELECT scanner_id FROM scanner_info WHERE scanner_id=ANY($1) AND deleted_at IS NULL FOR SHARE", &[&ids]).await?;
+            if found.len() != ids.len() {
+                return Err(UpdateError::Invalid("授权节点不存在、已删除或重复"));
+            }
         }
         Ok(())
     }
@@ -486,18 +500,7 @@ pub(crate) async fn update(
     }
     let id: i32 = row.get("id");
     let policy = serde_json::to_value(&update.policy)?;
-    if !update.policy.scanners.is_empty() {
-        let ids: Vec<String> = update
-            .policy
-            .scanners
-            .iter()
-            .map(ToString::to_string)
-            .collect();
-        let found = tx.query("SELECT scanner_id FROM scanner_info WHERE scanner_id=ANY($1) AND deleted_at IS NULL FOR SHARE", &[&ids]).await?;
-        if found.len() != ids.len() {
-            return Err(UpdateError::Invalid("授权节点不存在、已删除或重复"));
-        }
-    }
+    update.policy.validate_scanners(&tx).await?;
     let after = Access::from_row(&tx.query_one(
         "UPDATE users SET role=$2, access_policy=$3, access_version=access_version+1, update_at=NOW()
          WHERE id=$1 RETURNING role, access_version, access_policy",
@@ -894,14 +897,58 @@ mod tests {
         let app = test::init_service(
             App::new()
                 .app_data(web::Data::new(pool.clone()))
+                .app_data(web::Data::new(crate::config::PasswordHashConfig {
+                    m: 1,
+                    t: 1,
+                    p: 1,
+                }))
                 .wrap(CsrfMiddleware)
                 .wrap(AuthMiddleware)
                 .wrap(crate::api_response::ApiErrorMiddleware)
                 .service(handlers::access::current)
+                .service(handlers::admin_user::create_user)
                 .service(handlers::access::verify)
                 .service(handlers::access::put_user_access),
         )
         .await;
+        let client = pool.get().await.unwrap();
+        client
+            .batch_execute("SELECT setval(pg_get_serial_sequence('users', 'id'), (SELECT MAX(id) FROM users));")
+            .await
+            .unwrap();
+        let create_request = |username, policy| {
+            test::TestRequest::post()
+                .uri("/api/admin/users")
+                .cookie(Cookie::new("session", "admin-session"))
+                .insert_header(("X-CSRF-Token", "test-csrf"))
+                .set_json(json!({
+                    "username": username,
+                    "password": "initial-password",
+                    "role": READ_ONLY,
+                    "policy": policy
+                }))
+                .to_request()
+        };
+        let rejected = test::call_service(
+            &app,
+            create_request("wizard-user", json!({"permissions": ["create_scan"]})),
+        )
+        .await;
+        assert_eq!(rejected.status(), StatusCode::BAD_REQUEST);
+        let created = test::call_service(
+            &app,
+            create_request("wizard-user", json!({"permissions": ["read_results"]})),
+        )
+        .await;
+        assert_eq!(created.status(), StatusCode::CREATED);
+        let created = load(&client, Target::Username("wizard-user"))
+            .await
+            .unwrap();
+        assert_eq!(
+            created.policy.unwrap().permissions,
+            [Permission::ReadResults]
+        );
+        drop(client);
         let web_change = |session, csrf| {
             test::TestRequest::put()
             .uri("/api/admin/users/2/access")

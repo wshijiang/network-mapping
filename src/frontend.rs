@@ -21,6 +21,7 @@ const SPA_ROUTES: &[&str] = &[
     "/analysis/statistics",
     "/analysis/performance",
     "/admin/users",
+    "/admin/users/create",
     "/admin/tags",
     "/admin/intel",
     "/llm",
