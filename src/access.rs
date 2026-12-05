@@ -168,7 +168,7 @@ impl Policy {
             return Err("重试扫描需要创建扫描权限");
         }
         if self.permissions.contains(&SearchAllData) && !self.permissions.contains(&ReadResults) {
-            return Err("搜索所有数据需要读取结果权限");
+            return Err("访问所有测绘数据需要读取结果权限");
         }
         if self.permissions.contains(&ExportResults) && !self.permissions.contains(&ReadResults) {
             return Err("导出结果需要读取结果权限");
