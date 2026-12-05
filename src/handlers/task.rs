@@ -3441,8 +3441,22 @@ mod tests {
             stages: vec!["port_discovery".into(), "vulnerability_detection".into()],
             explicit_dns_resolvers: false,
             service_protocols: [
-                "dns_udp", "enip_udp", "bacnet", "ntp", "stun", "enip_io", "ldap", "ldaps", "amqp",
+                "dns_udp",
+                "enip_udp",
+                "bacnet",
+                "ntp",
+                "stun",
+                "enip_io",
+                "ldap",
+                "ldaps",
+                "amqp",
                 "amqps",
+                "snmp",
+                "coap",
+                "rpcbind_udp",
+                "sql_browser",
+                "mssql",
+                "rpcbind",
             ]
             .map(String::from)
             .to_vec(),

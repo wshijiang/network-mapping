@@ -14,10 +14,28 @@ use crate::{admin, audit};
 pub const DEFAULT_SCAN_PORTS: &str = "1-11000,11211,20000,27017,47808,11210,11300,11371,12174,13720,13721,16379,16992,16993,17185,19071,26379,27018,27019,28015,29015,34962-34964,37777,44818,50000,50090,51413,51820,60010,60030,61613,61616,62078,64738";
 /// Historical full-port default; existing tasks keep it and stay reusable.
 pub const LEGACY_FULL_SCAN_PORTS: &str = "1-65535";
-pub(crate) const UDP_INVENTORY_SERVICES: [&str; 5] =
-    ["dns_udp", "enip_udp", "bacnet", "ntp", "stun"];
-pub(crate) const TCP_INVENTORY_ONLY_SERVICES: [&str; 4] = ["ldap", "ldaps", "amqp", "amqps"];
-const DEFAULT_UDP_SERVICES: [&str; 3] = ["dns_udp", "enip_udp", "bacnet"];
+pub(crate) const UDP_INVENTORY_SERVICES: [&str; 9] = [
+    "dns_udp",
+    "enip_udp",
+    "bacnet",
+    "ntp",
+    "stun",
+    "snmp",
+    "coap",
+    "rpcbind_udp",
+    "sql_browser",
+];
+pub(crate) const TCP_INVENTORY_ONLY_SERVICES: [&str; 6] =
+    ["ldap", "ldaps", "amqp", "amqps", "mssql", "rpcbind"];
+const DEFAULT_UDP_SERVICES: [&str; 7] = [
+    "dns_udp",
+    "enip_udp",
+    "bacnet",
+    "snmp",
+    "coap",
+    "rpcbind_udp",
+    "sql_browser",
+];
 
 /// Expands a comma-separated port expression (`80,443,8000-8010`) into a set.
 /// Returns `None` for malformed segments so callers can fail closed.
@@ -289,7 +307,7 @@ pub(crate) fn validate_tcp_inventory_ports(
         .any(|service| TCP_INVENTORY_ONLY_SERVICES.contains(&service.as_str()))
         && !expand_port_set(ports).is_some_and(|ports| (1..=32).contains(&ports.len()))
     {
-        return Err("LDAP and AMQP inventory requires 1 to 32 explicit TCP ports");
+        return Err("explicit TCP inventory requires 1 to 32 explicit ports");
     }
     Ok(())
 }
@@ -311,7 +329,7 @@ mod service_plan_tests {
         assert_eq!(plan["stages"].as_array().unwrap().len(), 2);
         assert!(build_service_scan_plan("vulnerability_scan", &services).is_err());
         assert!(build_service_scan_plan("udp_inventory", &services).is_err());
-        assert!(validate_tcp_inventory_ports(&services, "389,636,5671-5672").is_ok());
+        assert!(validate_tcp_inventory_ports(&services, "111,389,636,1433,5671-5672").is_ok());
         for ports in ["", "1-11000", "0"] {
             assert!(validate_tcp_inventory_ports(&services, ports).is_err());
         }
@@ -564,7 +582,7 @@ mod protocol_options_tests {
         let plan = build_service_scan_plan("udp_inventory", &[]).unwrap();
         assert_eq!(
             plan["required_services"],
-            serde_json::json!(["dns_udp", "enip_udp", "bacnet"])
+            serde_json::json!(DEFAULT_UDP_SERVICES)
         );
         // The retired passive profile must no longer produce a plan.
         assert!(build_service_scan_plan("udp_passive", &[]).is_err());
@@ -642,11 +660,19 @@ mod protocol_options_tests {
         assert_eq!(plan["required_services"], serde_json::json!(services));
         assert_eq!(
             build_service_scan_plan("udp_inventory", &[]).unwrap()["required_services"],
-            serde_json::json!(["dns_udp", "enip_udp", "bacnet"])
+            serde_json::json!([
+                "dns_udp",
+                "enip_udp",
+                "bacnet",
+                "snmp",
+                "coap",
+                "rpcbind_udp",
+                "sql_browser"
+            ])
         );
         assert!(build_service_scan_plan("udp_inventory", &["dns".into()]).is_err());
         for profile in ["service_inventory", "vulnerability_scan"] {
-            for service in ["dns_udp", "ntp", "stun"] {
+            for service in UDP_INVENTORY_SERVICES {
                 assert!(build_service_scan_plan(profile, &[service.into()]).is_err());
             }
         }

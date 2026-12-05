@@ -1,6 +1,6 @@
 # 服务协议识别与部署
 
-本页涵盖 DNS（TCP/UDP）、DoH、DoT、VNC、Modbus TCP、EtherNet/IP、经典 S7comm、OPC UA、MQTT/MQTTS、BACnet/IP、NTP、STUN、LDAP/LDAPS 和 AMQP/AMQPS。端口用于选择探测目标，确认依赖协议响应或明确标记的历史被动证据。
+本页列出可定向盘点的 TCP/UDP 服务及其证据。端口用于选择探测目标，确认依赖协议响应或明确标记的历史被动证据。
 
 ## 支持矩阵
 
@@ -10,6 +10,11 @@
 | `dns_udp` → `service=dns` | UDP/53 | 独立 UDP 任务；连接式来源过滤及相同 DNS 校验 |
 | `ntp` | UDP/123 | 显式选用；关联基本 NTP 响应，记录协议版本、层级和 Kiss-o’-Death 状态 |
 | `stun` | UDP/3478 | 显式选用；关联 Binding 响应，记录结果类别和响应码 |
+| `snmp` | UDP/161 | 默认候选；无凭据 SNMPv3 USM 引擎发现，记录匹配的报告类型，不保留引擎 ID |
+| `coap` | UDP/5683 | 默认候选；确认明文 CoAP ACK 携带的应用响应，记录响应码 |
+| `rpcbind` / `rpcbind_udp` | TCP/111 / UDP/111 | 两种传输的默认候选；确认 RPCbind v4 的 NULL 应答，均记录 `service=rpcbind` |
+| `sql_browser` | UDP/1434 | 默认候选；SSRP 单播响应只保留实例数，不连接返回的端口 |
+| `mssql` | TCP/1433 | 默认候选；TDS PRELOGIN 协商记录加密模式，登录和 TLS-first 连接不在本项范围内 |
 | `ldap` / `ldaps` | TCP/389 / TLS 636 | 显式选用；关联匿名 Root DSE 搜索结果，记录结果码 |
 | `amqp` / `amqps` | TCP/5672 / TLS 5671 | 显式选用；确认 AMQP 0-9-1 的 `Connection.Start` |
 | `dot` | TCP/853 + TLS | 验证证书后进行 DNS 分帧和请求关联 |
@@ -25,11 +30,11 @@
 | `enip_io` | IPv4 UDP/2222 等 | 被动接收 CPF Sequenced Address + Connected Data，校验连接标识与长度；只识别帧格式，不证明会话有效或端口开放 |
 | `opcua_pubsub` | IPv4 UDP/4840 等 | 被动接收 UADP v1 DataSet NetworkMessage，要求 Publisher/WriterGroup/Payload 标头及结构完整的 Variant keyframe。支持有界标量；加密/签名、分块、RawData、DataValue、数组、增量帧和复杂 Variant 暂不确认 |
 
-默认 TCP 候选包括工业协议，LDAP、LDAPS、AMQP 和 AMQPS 可在资产盘点时显式选择。端口只决定探测目标或顺序，确认依赖合法响应。MQTT 原生握手可识别协议版本、认证拒绝及 TLS。EtherNet/IP 表示协议，OPC UA UDP 的 UADP PubSub 与 TCP HEL 识别独立。
+默认 TCP 候选包括工业协议。LDAP、LDAPS、AMQP、AMQPS、TDS 和 RPCbind 可在资产盘点时显式选择。端口只决定探测目标或顺序，确认依赖合法响应。MQTT 原生握手可识别协议版本、认证拒绝及 TLS。EtherNet/IP 表示协议，OPC UA UDP 的 UADP PubSub 与 TCP HEL 识别独立。
 
 ## TCP 任务
 
-`POST /api/task/create` 和 `/api/task/placement-preview` 支持 `service_probe_options`。TCP 使用 plan v1，省略或留空 `required_services` 时执行默认自动识别。指定 LDAP、LDAPS、AMQP 或 AMQPS 时使用 `service_inventory`，填写 1 至 32 个明确的 TCP 端口。必需阶段执行完整即可完成任务，个别端点可能缺少确认所需的响应。
+`POST /api/task/create` 和 `/api/task/placement-preview` 支持 `service_probe_options`。TCP 使用 plan v1，省略或留空 `required_services` 时执行默认自动识别。指定 LDAP、LDAPS、AMQP、AMQPS、TDS 或 RPCbind 时使用 `service_inventory`，填写 1 至 32 个明确的 TCP 端口。必需阶段执行完整即可完成任务，个别端点可能缺少确认所需的响应。
 
 ```json
 {
@@ -57,7 +62,7 @@ TLS 的 `server_name` 仅控制 Host/SNI 与证书名校验，实际连接固定
 
 ## UDP 主动任务
 
-UDP 使用 plan v2 和上传协议 3，与 TCP 分开创建任务。服务端启动初始化更新任务 profile 约束，升级部署须同步程序随附的数据库初始化 SQL。`udp_inventory` 默认选择 DNS、EtherNet/IP、BACnet/IP，经典 BACnet/IP 仅适用于 IPv4。控制台可调整协议勾选，通过 API 则使用 `required_services` 传入所需协议。预览、创建、调度与恢复共用保存的协议列表。目标限 256 个单播地址和 32 个明确端口。
+UDP 使用 plan v2 和上传协议 3，与 TCP 分开创建任务。服务端启动初始化更新任务 profile 约束，升级部署须同步程序随附的数据库初始化 SQL。`udp_inventory` 默认选择 DNS、EtherNet/IP、BACnet/IP、SNMPv3、CoAP、RPCbind v4 和 SQL Browser，经典 BACnet/IP 仅适用于 IPv4。控制台可调整协议勾选，通过 API 则使用 `required_services` 传入所需协议。预览、创建、调度与恢复共用保存的协议列表。目标限 256 个单播地址和 32 个明确端口。
 
 配套更新的扫描节点在每个 IP 与 UDP 端口上按协议列表顺序探测。收到首个有效且匹配的响应后记录该服务，跳过该端点的剩余协议。当前协议未确认时继续尝试下一适用协议。控制台按列表显示顺序提交，API 中 `required_services` 的顺序就是探测优先级。
 
@@ -77,7 +82,7 @@ UDP 使用 plan v2 和上传协议 3，与 TCP 分开创建任务。服务端启
 }
 ```
 
-部署顺序为服务端、扫描节点和配套 IPC 3 Worker、控制台。节点上报 `ntp` 或 `stun` 后才可领取相应任务，旧节点仍可领取默认 UDP 任务。NTP 与 STUN 使用原有上传和存储格式，无需为这两种协议单独迁移数据库。
+部署顺序为服务端、扫描节点和配套 IPC 3 Worker、控制台。显式选择的协议须由节点上报。可分别为 `snmp`、`coap`、`rpcbind_udp` 和 `sql_browser` 创建定向任务，常用端口为 `161`、`5683`、`111` 和 `1434`。新增协议沿用原有上传和存储格式。
 
 主动任务串行执行，受阶段累计期限、每目标超时、取消及速率限制；上限为节点配置与 5 次/秒中较小值，每请求最多接收 32 个不匹配报文，每报文最多 8192 字节。一个目标/端口完成后保存 ACK 检查点；恢复从下一端点继续。无有效响应不生成开放/关闭观察，也不产生伪造的成功服务。
 
