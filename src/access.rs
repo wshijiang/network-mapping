@@ -28,6 +28,16 @@ pub(crate) enum Permission {
 }
 
 impl Permission {
+    const ALL: [Self; 7] = [
+        Self::ReadResults,
+        Self::CreateScan,
+        Self::CancelScan,
+        Self::RetryScan,
+        Self::ExportResults,
+        Self::ReadAudit,
+        Self::ExportAudit,
+    ];
+
     fn grantable_to(self, role: i32) -> bool {
         use Permission::*;
         match role {
@@ -47,11 +57,13 @@ impl Permission {
 pub(crate) struct Policy {
     pub permissions: Vec<Permission>,
     pub expires_at: Option<DateTime<Utc>>,
+    // Target scope is unrestricted only when both target lists are empty.
     pub target_cidrs: Vec<IpNet>,
     pub domains: Vec<String>,
     pub scanners: Vec<Uuid>,
     pub profiles: Vec<String>,
     pub max_priority: u8,
+    // Zero disables the corresponding quota.
     pub max_targets: u32,
     pub max_ports: u16,
     pub port_ranges: Vec<String>,
@@ -61,6 +73,31 @@ pub(crate) struct Policy {
 }
 
 impl Policy {
+    pub(crate) fn for_new_user(role: i32) -> Option<Self> {
+        if role == ADMIN {
+            return None;
+        }
+        Some(Self {
+            permissions: Permission::ALL
+                .into_iter()
+                .filter(|permission| permission.grantable_to(role))
+                .collect(),
+            max_priority: if role == USER { 4 } else { 0 },
+            ..Self::default()
+        })
+    }
+
+    pub(crate) fn allows_scanner(&self, id: &Uuid) -> bool {
+        self.scanners.is_empty() || self.scanners.contains(id)
+    }
+
+    pub(crate) fn allows_dispatch(&self, mode: &str, ids: &[Uuid]) -> bool {
+        if self.scanners.is_empty() {
+            return true;
+        }
+        mode == "selected" && !ids.is_empty() && ids.iter().all(|id| self.allows_scanner(id))
+    }
+
     fn normalize_profiles(&mut self) {
         for profile in &mut self.profiles {
             if let Some(canonical) = crate::scan_control::profiles::ip_profile_alias(profile) {
@@ -117,17 +154,11 @@ impl Policy {
         }
         let scan = self.permissions.contains(&CreateScan);
         if scan
-            && (self.scanners.is_empty()
-                || self.profiles.is_empty()
-                || self.max_targets == 0
-                || self.max_targets > 65536
-                || self.max_ports == 0
-                || self.port_ranges.is_empty()
-                || !(1..=100).contains(&self.max_active_tasks)
-                || !(1..=10000).contains(&self.tasks_per_day)
-                || (self.target_cidrs.is_empty() && self.domains.is_empty()))
+            && (self.max_targets > 65536
+                || self.max_active_tasks > 100
+                || self.tasks_per_day > 10000)
         {
-            return Err("创建扫描需要指定节点、模式及目标范围");
+            return Err("扫描任务配额超出允许范围");
         }
         if self.permissions.contains(&RetryScan) && !scan {
             return Err("重试扫描需要创建扫描权限");
@@ -137,9 +168,6 @@ impl Policy {
         }
         if self.permissions.contains(&ExportAudit) && !self.permissions.contains(&ReadAudit) {
             return Err("导出审计需要读取审计权限");
-        }
-        if self.permissions.contains(&ReadAudit) && self.audit_categories.is_empty() {
-            return Err("读取审计需要指定审计类别");
         }
         Ok(())
     }
@@ -167,9 +195,10 @@ impl Policy {
             .collect();
         let port_count = ports.split(',').try_fold(0_u32, |count, range| {
             let (start, end) = parse_port_range(range)?;
-            if !allowed
-                .iter()
-                .any(|(min, max)| *min <= start && end <= *max)
+            if !self.port_ranges.is_empty()
+                && !allowed
+                    .iter()
+                    .any(|(min, max)| *min <= start && end <= *max)
             {
                 return None;
             }
@@ -181,22 +210,24 @@ impl Policy {
                 net.contains(&mapped.network()) || mapped.contains(&net.network())
             }
             _ => false,
-        }) && count <= u128::from(self.max_targets)
-            && port_count.is_some_and(|count| count <= u32::from(self.max_ports))
+        }) && (self.max_targets == 0 || count <= u128::from(self.max_targets))
+            && port_count
+                .is_some_and(|count| self.max_ports == 0 || count <= u32::from(self.max_ports))
             && profile != "udp_passive"
             && priority <= self.max_priority
-            && self.profiles.iter().any(|p| p == profile)
-            && ips
-                .iter()
-                .all(|target| self.target_cidrs.iter().any(|scope| scope.contains(target)))
-            && domains.iter().all(|target| {
-                self.domains.iter().any(|scope| {
-                    target == scope
-                        || target
-                            .strip_suffix(scope)
-                            .is_some_and(|prefix| prefix.ends_with('.'))
-                })
-            })
+            && (self.profiles.is_empty() || self.profiles.iter().any(|p| p == profile))
+            && ((self.target_cidrs.is_empty() && self.domains.is_empty())
+                || (ips
+                    .iter()
+                    .all(|target| self.target_cidrs.iter().any(|scope| scope.contains(target)))
+                    && domains.iter().all(|target| {
+                        self.domains.iter().any(|scope| {
+                            target == scope
+                                || target
+                                    .strip_suffix(scope)
+                                    .is_some_and(|prefix| prefix.ends_with('.'))
+                        })
+                    })))
     }
 }
 
@@ -507,6 +538,9 @@ pub(crate) async fn ensure_scan_authorized<C: GenericClient + Sync>(
     ).await?.ok_or(UpdateError::Forbidden)?;
     if let Some(value) = row.get::<_, Option<Value>>("access_policy") {
         let policy: Policy = serde_json::from_value(value)?;
+        if policy.max_active_tasks == 0 && policy.tasks_per_day == 0 {
+            return Ok(());
+        }
         let usage = client.query_one(
             "SELECT COUNT(*) FILTER (WHERE task_status IN ('pending','running')) AS active,
                 COUNT(*) FILTER (WHERE task_create_time >= (EXTRACT(EPOCH FROM NOW()-INTERVAL '24 hours')*1000)::BIGINT) AS daily
@@ -514,8 +548,10 @@ pub(crate) async fn ensure_scan_authorized<C: GenericClient + Sync>(
                 OR task_create_time >= (EXTRACT(EPOCH FROM NOW()-INTERVAL '24 hours')*1000)::BIGINT)",
             &[&owner],
         ).await?;
-        if usage.get::<_, i64>("active") >= i64::from(policy.max_active_tasks)
-            || usage.get::<_, i64>("daily") >= i64::from(policy.tasks_per_day)
+        if (policy.max_active_tasks > 0
+            && usage.get::<_, i64>("active") >= i64::from(policy.max_active_tasks))
+            || (policy.tasks_per_day > 0
+                && usage.get::<_, i64>("daily") >= i64::from(policy.tasks_per_day))
         {
             return Err(UpdateError::Quota);
         }
@@ -526,6 +562,50 @@ pub(crate) async fn ensure_scan_authorized<C: GenericClient + Sync>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn new_users_receive_all_role_permissions_with_no_scan_limits() {
+        use Permission::*;
+        assert!(Policy::for_new_user(ADMIN).is_none());
+        for (role, expected) in [
+            (
+                USER,
+                vec![
+                    ReadResults,
+                    CreateScan,
+                    CancelScan,
+                    RetryScan,
+                    ExportResults,
+                ],
+            ),
+            (READ_ONLY, vec![ReadResults, ExportResults]),
+            (AUDITOR, vec![ReadAudit, ExportAudit]),
+        ] {
+            let mut policy = Policy::for_new_user(role).unwrap();
+            policy.validate(role).unwrap();
+            assert_eq!(policy.permissions, expected);
+            if role == USER {
+                assert!(policy.allows_dispatch("automatic", &[]));
+                assert!(policy.allows_dispatch("selected", &[Uuid::new_v4()]));
+                assert!(policy.allows_targets(
+                    &["192.0.2.0/24".parse().unwrap()],
+                    &[],
+                    "port_only",
+                    4,
+                    "1-65535"
+                ));
+                assert!(policy.allows_targets(
+                    &[],
+                    &["example.org".into()],
+                    "dns_records",
+                    4,
+                    "53"
+                ));
+                assert!(!policy.allows_targets(&[], &[], "port_only", 4, "0"));
+                assert_eq!((policy.max_active_tasks, policy.tasks_per_day), (0, 0));
+            }
+        }
+    }
 
     #[test]
     fn legacy_accounts_must_be_granted_explicit_permission_to_create_or_retry_scans() {
@@ -767,6 +847,20 @@ mod tests {
             .unwrap();
         let existing = load(&client, Target::Id(2)).await.unwrap();
         assert_eq!(existing.policy.unwrap().profiles, ["port_only"]);
+        let default_policy = serde_json::to_value(Policy::for_new_user(USER).unwrap()).unwrap();
+        client.execute(
+            "INSERT INTO users(id,username,password,role,access_policy) VALUES (4,'new-owner','unused',2,$1)",
+            &[&default_policy],
+        ).await.unwrap();
+        ensure_scan_authorized(&client, 4, Some(0)).await.unwrap();
+        let default_task_id = Uuid::now_v7().to_string();
+        client.execute("INSERT INTO scan_task(user_id,task_id,task_initiator,task_target,user_access_version) VALUES(4,$1,'new-owner',ARRAY['192.0.2.1'::INET],0)", &[&default_task_id]).await.unwrap();
+        let foreign_scanner = Uuid::now_v7().to_string();
+        client.execute("INSERT INTO scanner_info(scanner_id,name,create_user,is_enable,dispatch_scope,dispatch_owner_id) VALUES($1,'private',1,true,'dedicated',2)", &[&foreign_scanner]).await.unwrap();
+        for (candidate, allowed) in [(scanner.to_string(), true), (foreign_scanner, false)] {
+            let eligible: bool = client.query_one("SELECT api_scan_task_enabled(t) AND user_scan_scanner_allowed(t,$2) FROM scan_task t WHERE task_id=$1", &[&default_task_id, &candidate]).await.unwrap().get(0);
+            assert_eq!(eligible, allowed);
+        }
         let task_id = Uuid::now_v7().to_string();
         client.execute("INSERT INTO scan_task(user_id,task_id,task_initiator,task_target,user_access_version) VALUES(2,$1,'owner',ARRAY['192.0.2.1'::INET],$2)", &[&task_id, &grant.version]).await.unwrap();
         for (candidate, allowed) in [(scanner, true), (Uuid::now_v7(), false)] {

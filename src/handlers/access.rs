@@ -47,6 +47,7 @@ pub(crate) async fn current(req: HttpRequest) -> HttpResponse {
             "backup_management":backup_management,
             "legacy_user":access.legacy_user(),
             "profiles":access.policy.as_ref().map(|p| &p.profiles),
+            "scanner_selection_required":access.policy.as_ref().is_some_and(|p| !p.scanners.is_empty()),
             "max_priority":access.policy.as_ref().map(|p| p.max_priority),
         }}))
 }

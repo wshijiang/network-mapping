@@ -413,11 +413,23 @@ pub async fn create_user(
         Ok(value) => value,
         Err(error_value) => return error_response("CreateManagedUserTxError", error_value.into()),
     };
+    let policy = match crate::access::Policy::for_new_user(body.role)
+        .map(serde_json::to_value)
+        .transpose()
+    {
+        Ok(value) => value,
+        Err(error) => {
+            return error_response(
+                "CreateManagedUserPolicyError",
+                ManagementError::Other(error.to_string()),
+            );
+        }
+    };
     let inserted = transaction
         .query_one(
             "INSERT INTO users (username, password, role, email, limit_login, login_error_count, access_policy) \
-             VALUES ($1, $2, $3, $4, FALSE, 0, '{}'::JSONB) RETURNING id;",
-            &[&username, &password_hash, &body.role, &email],
+             VALUES ($1, $2, $3, $4, FALSE, 0, $5) RETURNING id;",
+            &[&username, &password_hash, &body.role, &email, &policy],
         )
         .await;
     let user_id = match inserted {
