@@ -340,6 +340,11 @@ impl Access {
 
     pub(crate) fn allows_route(&self, method: &Method, path: &str) -> bool {
         use Permission::*;
+        let path = if matches!(*method, Method::GET | Method::HEAD) {
+            crate::realtime::query_path(path).unwrap_or(path)
+        } else {
+            path
+        };
         if self.role == ADMIN {
             return true;
         }
@@ -748,6 +753,14 @@ mod tests {
             assert!(!access.allows_route(&Method::GET, "/api/dashboard/overview"));
         }
         assert!(scoped(ADMIN, vec![]).allows_route(&Method::GET, "/api/dashboard/overview"));
+    fn resource_streams_inherit_the_corresponding_read_policy() {
+        let reader = scoped(READ_ONLY, vec![Permission::ReadResults]);
+        let task = Uuid::new_v4();
+        assert!(reader.allows_route(&Method::GET, &format!("/api/task/{task}/events")));
+        assert!(!reader.allows_route(&Method::POST, &format!("/api/task/{task}/events")));
+        assert!(!reader.allows_route(&Method::GET, "/api/data-import/tasks/events"));
+        assert!(!reader.allows_route(&Method::GET, "/api/reports/events"));
+        assert!(!reader.allows_route(&Method::GET, "/api/task/invalid/events"));
     }
 
     #[test]
