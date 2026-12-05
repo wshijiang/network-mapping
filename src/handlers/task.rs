@@ -3458,6 +3458,7 @@ mod tests {
                 "coap",
                 "rpcbind_udp",
                 "sql_browser",
+                "http3",
                 "mssql",
                 "rpcbind",
             ]

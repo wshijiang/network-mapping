@@ -14,6 +14,7 @@
 | `coap` | UDP/5683 | 默认候选；确认明文 CoAP ACK 携带的应用响应，记录响应码 |
 | `rpcbind` / `rpcbind_udp` | TCP/111 / UDP/111 | 两种传输的默认候选；确认 RPCbind v4 的 NULL 应答，均记录 `service=rpcbind` |
 | `sql_browser` | UDP/1434 | 默认候选；SSRP 单播响应只保留实例数，不连接返回的端口 |
+| `http3` | UDP/443 | 默认候选，支持自定义端口。验证 QUIC 握手的证书，记录协商的 ALPN `h3` |
 | `mssql` | TCP/1433 | 默认候选；TDS PRELOGIN 协商记录加密模式，登录和 TLS-first 连接不在本项范围内 |
 | `ldap` / `ldaps` | TCP/389 / TLS 636 | 默认候选；关联匿名 Root DSE 搜索结果，记录结果码 |
 | `amqp` / `amqps` | TCP/5672 / TLS 5671 | 默认候选；确认 AMQP 0-9-1 的 `Connection.Start` |
@@ -64,7 +65,7 @@ TLS 的 `server_name` 仅控制 Host/SNI 与证书名校验，实际连接固定
 
 ## UDP 主动任务
 
-UDP 使用 plan v2 和上传协议 3，与 TCP 分开创建任务。服务端启动初始化更新任务 profile 约束，升级部署须同步程序随附的数据库初始化 SQL。`udp_inventory` 默认选择 DNS、EtherNet/IP、BACnet/IP、SNMPv3、CoAP、RPCbind v4 和 SQL Browser，经典 BACnet/IP 仅适用于 IPv4。控制台可调整协议勾选，通过 API 则使用 `required_services` 传入所需协议。预览、创建、调度与恢复共用保存的协议列表。目标限 256 个单播地址和 32 个明确端口。
+UDP 使用 plan v2 和上传协议 3，与 TCP 分开创建任务。服务端启动初始化更新任务 profile 约束，升级部署须同步程序随附的数据库初始化 SQL。`udp_inventory` 默认选择 DNS、EtherNet/IP、BACnet/IP、SNMPv3、CoAP、RPCbind v4、SQL Browser 和 HTTP/3，经典 BACnet/IP 仅适用于 IPv4。控制台可调整协议勾选，通过 API 则使用 `required_services` 传入所需协议。预览、创建、调度与恢复共用保存的协议列表。目标限 256 个单播地址和 32 个明确端口。
 
 配套更新的扫描节点在每个 IP 与 UDP 端口上按协议列表顺序探测。收到首个有效且匹配的响应后记录该服务，跳过该端点的剩余协议。当前协议未确认时继续尝试下一适用协议。控制台按列表显示顺序提交，API 中 `required_services` 的顺序就是探测优先级。
 
@@ -84,9 +85,19 @@ UDP 使用 plan v2 和上传协议 3，与 TCP 分开创建任务。服务端启
 }
 ```
 
-部署顺序为服务端、扫描节点和配套 IPC 3 Worker、控制台。显式选择的协议须由节点上报。可分别为 `snmp`、`coap`、`rpcbind_udp` 和 `sql_browser` 创建定向任务，常用端口为 `161`、`5683`、`111` 和 `1434`。新增协议沿用原有上传和存储格式。
+HTTP/3 可使用同一默认协议列表在自定义端口探测。证书签给域名时，提供 TLS 服务名。可用 `tls_ca_pem` 追加公开 CA。握手连接固定到任务 IP 和端口，且不发送 HTTP 请求。
 
-主动任务串行执行，受阶段累计期限、每目标超时、取消及速率限制；上限为节点配置与 5 次/秒中较小值，每请求最多接收 32 个不匹配报文，每报文最多 8192 字节。一个目标/端口完成后保存 ACK 检查点；恢复从下一端点继续。无有效响应不生成开放/关闭观察，也不产生伪造的成功服务。
+```json
+{
+  "ip": "192.0.2.80", "port": "8443", "level": 1,
+  "scan_profile": "udp_inventory",
+  "service_probe_options": {"server_name": "web.example"}
+}
+```
+
+部署顺序为服务端、扫描节点和配套 IPC 3 Worker、控制台。新建默认 UDP 任务要求节点上报 `http3` 及其余七个默认协议，并允许每端点至少八次探测。已有任务继续使用各自保存的列表。各协议可单独选择以缩小任务范围。新增协议沿用原有上传和存储格式。
+
+主动任务串行执行，受阶段累计期限、每目标超时、取消及速率限制。探测次数上限为节点配置与 5 次/秒中较小值。基于单个 UDP 请求的探针最多接收 32 个不匹配报文，每报文最多 8192 字节。HTTP/3 每次探测最多发送 32 个 QUIC 数据报。一个目标/端口完成后保存 ACK 检查点，恢复从下一端点继续。无有效响应时，端点保持未确认。
 
 早期的 `udp_passive` 被动接收模式（EtherNet/IP I/O、OPC UA UADP）已随扫描模式收敛下线：创建接口拒绝该 profile，`service_probe_options` 不再接受 `passive_*` 字段，节点不再声明 `opcua_pubsub` / `enip_io` 协议能力。数据库 profile 约束与心跳能力校验仍容忍这些历史取值，保证存量任务行与滚动升级期间的旧节点心跳不受影响；历史被动结果（`source=passive_udp`）只读展示，不参与新任务。
 

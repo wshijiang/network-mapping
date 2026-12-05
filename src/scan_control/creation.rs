@@ -14,7 +14,7 @@ use crate::{admin, audit};
 pub const DEFAULT_SCAN_PORTS: &str = "1-11000,11211,20000,27017,47808,11210,11300,11371,12174,13720,13721,16379,16992,16993,17185,19071,26379,27018,27019,28015,29015,34962-34964,37777,44818,50000,50090,51413,51820,60010,60030,61613,61616,62078,64738";
 /// Historical full-port default; existing tasks keep it and stay reusable.
 pub const LEGACY_FULL_SCAN_PORTS: &str = "1-65535";
-pub(crate) const UDP_INVENTORY_SERVICES: [&str; 9] = [
+pub(crate) const UDP_INVENTORY_SERVICES: [&str; 10] = [
     "dns_udp",
     "enip_udp",
     "bacnet",
@@ -24,10 +24,11 @@ pub(crate) const UDP_INVENTORY_SERVICES: [&str; 9] = [
     "coap",
     "rpcbind_udp",
     "sql_browser",
+    "http3",
 ];
 pub(crate) const TCP_INVENTORY_ONLY_SERVICES: [&str; 6] =
     ["ldap", "ldaps", "amqp", "amqps", "mssql", "rpcbind"];
-const DEFAULT_UDP_SERVICES: [&str; 7] = [
+const DEFAULT_UDP_SERVICES: [&str; 8] = [
     "dns_udp",
     "enip_udp",
     "bacnet",
@@ -35,6 +36,7 @@ const DEFAULT_UDP_SERVICES: [&str; 7] = [
     "coap",
     "rpcbind_udp",
     "sql_browser",
+    "http3",
 ];
 
 /// Expands a comma-separated port expression (`80,443,8000-8010`) into a set.
@@ -155,11 +157,21 @@ pub fn build_service_scan_plan_with_options(
     options.validate()?;
     let automatic_tcp =
         services.is_empty() && matches!(profile, "service_inventory" | "vulnerability_scan");
-    if profile == "udp_inventory" && *options != ServiceProbeOptions::default() {
-        return Err("UDP inventory does not accept TCP probe options");
+    let udp_tls = profile == "udp_inventory"
+        && (services.is_empty() || services.iter().any(|service| service == "http3"));
+    if profile == "udp_inventory" {
+        let mut remaining = options.clone();
+        if udp_tls {
+            remaining.server_name = None;
+            remaining.tls_ca_pem = None;
+        }
+        if remaining != ServiceProbeOptions::default() {
+            return Err("UDP inventory accepts TLS options with HTTP/3 selection only");
+        }
     }
     if (options.server_name.is_some() || options.tls_ca_pem.is_some())
         && !automatic_tcp
+        && !udp_tls
         && !services
             .iter()
             .any(|s| matches!(s.as_str(), "dot" | "doh" | "mqtts" | "ldaps" | "amqps"))
@@ -667,7 +679,8 @@ mod protocol_options_tests {
                 "snmp",
                 "coap",
                 "rpcbind_udp",
-                "sql_browser"
+                "sql_browser",
+                "http3"
             ])
         );
         assert!(build_service_scan_plan("udp_inventory", &["dns".into()]).is_err());
@@ -692,6 +705,20 @@ mod protocol_options_tests {
         // passive profile/protocols are rejected everywhere.
         assert!(
             build_service_scan_plan_with_options("udp_inventory", &["dns_udp".into()], &options)
+                .is_err()
+        );
+        assert!(build_service_scan_plan_with_options("udp_inventory", &[], &options).is_err());
+        let tls = ServiceProbeOptions {
+            server_name: Some("web.example".into()),
+            ..Default::default()
+        };
+        for services in [vec![], vec!["http3".into()]] {
+            let plan =
+                build_service_scan_plan_with_options("udp_inventory", &services, &tls).unwrap();
+            assert_eq!(plan["service_probe_options"]["server_name"], "web.example");
+        }
+        assert!(
+            build_service_scan_plan_with_options("udp_inventory", &["dns_udp".into()], &tls)
                 .is_err()
         );
         assert!(build_scan_plan("udp_passive").is_err());
