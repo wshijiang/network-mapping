@@ -40,6 +40,7 @@ pub(crate) async fn execute(
                 .map_err(|error| error as Box<dyn std::error::Error>)
         }
         ServerCommand::Limits { command } => crate::limits::execute(pool, command).await,
+        ServerCommand::Sse { command } => crate::sse_settings::execute(pool, command).await,
         ServerCommand::Intel { command } => crate::threat_intel::cli::execute(command, pool).await,
         ServerCommand::User { command } => execute_user(command, pool, password_config).await,
         ServerCommand::Syslog { command } => {
@@ -291,9 +292,12 @@ async fn create_user(
         .map_err(|error| format!("生成密码哈希失败：{error:?}"))?;
     let mut client = pool.get().await?;
     let transaction = client.transaction().await?;
+    let policy = crate::access::Policy::for_new_user(role)
+        .map(serde_json::to_value)
+        .transpose()?;
     let row = match transaction.query_one(
-        "INSERT INTO users(username,password,role,email,limit_login,login_error_count,access_policy) VALUES($1,$2,$3,$4,FALSE,0,CASE WHEN $3=1 THEN NULL ELSE '{}'::JSONB END) RETURNING id",
-        &[&username, &password_hash, &role, &email],
+        "INSERT INTO users(username,password,role,email,limit_login,login_error_count,access_policy) VALUES($1,$2,$3,$4,FALSE,0,$5) RETURNING id",
+        &[&username, &password_hash, &role, &email, &policy],
     ).await {
         Ok(row) => row,
         Err(error) if error.code() == Some(&SqlState::UNIQUE_VIOLATION) => return Err("用户名已存在，已删除用户名也不能重复使用".into()),
