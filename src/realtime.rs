@@ -173,7 +173,7 @@ pub(crate) struct ResourceEvents {
 #[derive(Default)]
 struct ConnectionCounts {
     total: u32,
-    by_user: HashMap<i32, u32>,
+    by_session: HashMap<[u8; 32], u32>,
 }
 
 impl ResourceEvents {
@@ -187,18 +187,24 @@ impl ResourceEvents {
         }
     }
 
-    async fn lease(&self, user: i32) -> Option<Lease> {
+    async fn lease(&self, session: &str) -> Option<Lease> {
+        let session_key = openssl::sha::sha256(session.as_bytes());
         let limits = self.limits.get().await.value;
         let mut connections = self.connections.lock().unwrap_or_else(|e| e.into_inner());
         if connections.total >= limits.per_instance
-            || connections.by_user.get(&user).copied().unwrap_or(0) >= limits.per_user
+            || connections
+                .by_session
+                .get(&session_key)
+                .copied()
+                .unwrap_or(0)
+                >= limits.per_session
         {
             return None;
         }
         connections.total += 1;
-        *connections.by_user.entry(user).or_default() += 1;
+        *connections.by_session.entry(session_key).or_default() += 1;
         Some(Lease {
-            user,
+            session_key,
             connections: self.connections.clone(),
         })
     }
@@ -236,16 +242,16 @@ impl ResourceEvents {
 }
 
 struct Lease {
-    user: i32,
+    session_key: [u8; 32],
     connections: Arc<Mutex<ConnectionCounts>>,
 }
 impl Drop for Lease {
     fn drop(&mut self) {
         let mut connections = self.connections.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(count) = connections.by_user.get_mut(&self.user) {
+        if let Some(count) = connections.by_session.get_mut(&self.session_key) {
             *count -= 1;
             if *count == 0 {
-                connections.by_user.remove(&self.user);
+                connections.by_session.remove(&self.session_key);
             }
             connections.total -= 1;
         }
@@ -584,7 +590,7 @@ async fn observe(
     if *resource != "system_data" && !events.online.load(Ordering::Acquire) {
         return HttpResponse::ServiceUnavailable().finish();
     }
-    let Some(lease) = events.lease(user.id).await else {
+    let Some(lease) = events.lease(&session.session).await else {
         return HttpResponse::TooManyRequests()
             .insert_header(("Retry-After", "30"))
             .finish();
@@ -1744,16 +1750,16 @@ mod tests {
         let initial: serde_json::Value = test::call_and_read_body_json(&management, read()).await;
         assert_eq!(
             initial["data"]["document"],
-            serde_json::json!({"per_user": 8, "per_instance": 512})
+            serde_json::json!({"per_session": 15, "per_instance": 512})
         );
-        let update = |per_user, per_instance| {
+        let update = |per_session, per_instance| {
             test::TestRequest::post()
                 .uri(uri)
                 .cookie(Cookie::new("session", foreign_token.clone()))
                 .insert_header(("X-CSRF-Token", foreign_token.as_str()))
                 .set_json(serde_json::json!({
                     "expectedRevision": initial["data"]["revision"],
-                    "document": {"per_user": per_user, "per_instance": per_instance}
+                    "document": {"per_session": per_session, "per_instance": per_instance}
                 }))
                 .to_request()
         };
@@ -1769,21 +1775,49 @@ mod tests {
             test::call_service(&management, update(2, 2)).await.status(),
             409
         );
-        let connect = || {
+        let connect = |token: &str| {
             test::TestRequest::get()
                 .uri("/api/data/system-data/events")
-                .cookie(Cookie::new("session", foreign_token.clone()))
+                .cookie(Cookie::new("session", token.to_owned()))
                 .to_request()
         };
-        let open_stream = test::call_service(&app, connect()).await;
+        let open_stream = test::call_service(&app, connect(&foreign_token)).await;
         assert_eq!(open_stream.status(), 200);
-        let saturated = test::call_service(&app, connect()).await;
+        let saturated = test::call_service(&app, connect(&foreign_token)).await;
         assert_eq!(saturated.status(), 429);
         assert_eq!(saturated.headers().get("retry-after").unwrap(), "30");
 
+        // A separate authenticated session for the same user has its own quota.
+        let second_session = Uuid::new_v4().to_string();
+        client.execute(
+            "INSERT INTO session(user_id,token,csrf_token,totp_verify_successful) VALUES($1,$2,$2,TRUE)",
+            &[&other, &second_session],
+        ).await.unwrap();
+        let second_stream = test::call_service(&app, connect(&second_session)).await;
+        assert_eq!(second_stream.status(), 200);
+
+        let third_session = Uuid::new_v4().to_string();
+        client.execute(
+            "INSERT INTO session(user_id,token,csrf_token,totp_verify_successful) VALUES($1,$2,$2,TRUE)",
+            &[&other, &third_session],
+        ).await.unwrap();
+        assert_eq!(
+            test::call_service(&app, connect(&third_session))
+                .await
+                .status(),
+            429
+        );
+        drop(second_stream);
+        assert_eq!(
+            test::call_service(&app, connect(&third_session))
+                .await
+                .status(),
+            200
+        );
+
         use clap::Parser;
         let args =
-            crate::config::Clis::try_parse_from(["networkm", "sse", "set", "--per-user", "2"])
+            crate::config::Clis::try_parse_from(["networkm", "sse", "set", "--per-session", "2"])
                 .unwrap();
         let Some(crate::config::ServerCommand::Sse { command }) = args.command else {
             panic!("expected SSE subcommand");
@@ -1795,9 +1829,14 @@ mod tests {
         let changed: serde_json::Value = test::call_and_read_body_json(&management, read()).await;
         assert_eq!(
             changed["data"]["document"],
-            serde_json::json!({"per_user": 2, "per_instance": 2})
+            serde_json::json!({"per_session": 2, "per_instance": 2})
         );
-        assert_eq!(test::call_service(&app, connect()).await.status(), 200);
+        assert_eq!(
+            test::call_service(&app, connect(&foreign_token))
+                .await
+                .status(),
+            200
+        );
         drop(open_stream);
         drop(management);
         drop(app);
@@ -1837,25 +1876,25 @@ mod tests {
         );
     }
     #[tokio::test]
-    async fn connection_leases_follow_live_account_and_instance_limits() {
+    async fn connection_leases_follow_live_session_and_instance_limits() {
         let config = RuntimeConfig::new(
             SseLimits {
-                per_user: 2,
+                per_session: 2,
                 per_instance: 3,
             },
             1,
         );
         let events = ResourceEvents::new(config.clone());
-        let first = events.lease(1).await.unwrap();
-        let second = events.lease(1).await.unwrap();
-        assert!(events.lease(1).await.is_none());
-        let other_user = events.lease(2).await.unwrap();
-        assert!(events.lease(3).await.is_none());
+        let first = events.lease("first").await.unwrap();
+        let second = events.lease("first").await.unwrap();
+        assert!(events.lease("first").await.is_none());
+        let other_session = events.lease("second").await.unwrap();
+        assert!(events.lease("third").await.is_none());
 
         config
             .replace(
                 SseLimits {
-                    per_user: 1,
+                    per_session: 1,
                     per_instance: 2,
                 },
                 2,
@@ -1863,24 +1902,24 @@ mod tests {
             .await;
         assert_eq!(events.connections.lock().unwrap().total, 3);
         drop(first);
-        assert!(events.lease(3).await.is_none());
-        drop(other_user);
-        assert!(events.lease(1).await.is_none());
-        let third_user = events.lease(3).await.unwrap();
+        assert!(events.lease("third").await.is_none());
+        drop(other_session);
+        assert!(events.lease("first").await.is_none());
+        let third_session = events.lease("third").await.unwrap();
 
         config
             .replace(
                 SseLimits {
-                    per_user: 4,
+                    per_session: 4,
                     per_instance: 10,
                 },
                 3,
             )
             .await;
-        let extra = events.lease(1).await.unwrap();
-        drop((second, third_user, extra));
+        let extra = events.lease("first").await.unwrap();
+        drop((second, third_session, extra));
         let connections = events.connections.lock().unwrap();
         assert_eq!(connections.total, 0);
-        assert!(connections.by_user.is_empty());
+        assert!(connections.by_session.is_empty());
     }
 }
