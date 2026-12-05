@@ -19,6 +19,7 @@ pub(crate) const AUDITOR: i32 = 4;
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Permission {
     ReadResults,
+    SearchAllData,
     CreateScan,
     CancelScan,
     RetryScan,
@@ -28,8 +29,9 @@ pub(crate) enum Permission {
 }
 
 impl Permission {
-    const ALL: [Self; 7] = [
+    const ALL: [Self; 8] = [
         Self::ReadResults,
+        Self::SearchAllData,
         Self::CreateScan,
         Self::CancelScan,
         Self::RetryScan,
@@ -43,9 +45,9 @@ impl Permission {
         match role {
             USER => matches!(
                 self,
-                ReadResults | CreateScan | CancelScan | RetryScan | ExportResults
+                ReadResults | SearchAllData | CreateScan | CancelScan | RetryScan | ExportResults
             ),
-            READ_ONLY => matches!(self, ReadResults | ExportResults),
+            READ_ONLY => matches!(self, ReadResults | SearchAllData | ExportResults),
             AUDITOR => matches!(self, ReadAudit | ExportAudit),
             _ => false,
         }
@@ -80,7 +82,9 @@ impl Policy {
         Some(Self {
             permissions: Permission::ALL
                 .into_iter()
-                .filter(|permission| permission.grantable_to(role))
+                .filter(|permission| {
+                    *permission != Permission::SearchAllData && permission.grantable_to(role)
+                })
                 .collect(),
             max_priority: if role == USER { 4 } else { 0 },
             ..Self::default()
@@ -111,7 +115,7 @@ impl Policy {
     pub(crate) fn validate(&mut self, role: i32) -> Result<(), &'static str> {
         use Permission::*;
         if !matches!(role, USER | READ_ONLY | AUDITOR)
-            || self.permissions.len() > 7
+            || self.permissions.len() > 8
             || self.permissions.iter().any(|p| !p.grantable_to(role))
         {
             return Err("角色或权限超出可授予范围");
@@ -162,6 +166,9 @@ impl Policy {
         }
         if self.permissions.contains(&RetryScan) && !scan {
             return Err("重试扫描需要创建扫描权限");
+        }
+        if self.permissions.contains(&SearchAllData) && !self.permissions.contains(&ReadResults) {
+            return Err("搜索所有数据需要读取结果权限");
         }
         if self.permissions.contains(&ExportResults) && !self.permissions.contains(&ReadResults) {
             return Err("导出结果需要读取结果权限");
@@ -314,6 +321,9 @@ impl Access {
         if self.role == ADMIN {
             return true;
         }
+        if path == "/api/dashboard/overview" {
+            return false;
+        }
         if self.legacy_user() {
             return !(*method == Method::POST
                 && (matches!(path, "/api/task/create" | "/api/task/create-dns")
@@ -404,7 +414,6 @@ impl Access {
                         | "/api/search/service"
                         | "/api/search/banner"
                         | "/api/search/values"
-                        | "/api/dashboard/overview"
                         | "/api/analysis/distribution"
                         | "/api/analysis/discovery-heatmap"
                         | "/api/analysis/statistics/catalog"
@@ -608,6 +617,41 @@ mod tests {
                 assert_eq!((policy.max_active_tasks, policy.tasks_per_day), (0, 0));
             }
         }
+    }
+
+    #[test]
+    fn global_search_requires_explicit_grant_and_read_permission() {
+        use Permission::*;
+        for role in [USER, READ_ONLY] {
+            let mut policy = Policy {
+                permissions: vec![SearchAllData],
+                ..Policy::default()
+            };
+            assert!(policy.validate(role).is_err());
+            policy.permissions.push(ReadResults);
+            assert!(policy.validate(role).is_ok());
+            assert!(scoped(role, policy.permissions).allows(SearchAllData));
+            assert!(!scoped(role, vec![ReadResults]).allows(SearchAllData));
+        }
+        assert!(!scoped(AUDITOR, vec![SearchAllData]).allows(SearchAllData));
+    }
+
+    #[test]
+    fn dashboard_is_admin_only_including_legacy_users() {
+        let legacy = Access {
+            role: USER,
+            version: 0,
+            policy: None,
+        };
+        for access in [
+            legacy,
+            scoped(USER, vec![Permission::ReadResults]),
+            scoped(READ_ONLY, vec![Permission::ReadResults]),
+            scoped(AUDITOR, vec![Permission::ReadAudit]),
+        ] {
+            assert!(!access.allows_route(&Method::GET, "/api/dashboard/overview"));
+        }
+        assert!(scoped(ADMIN, vec![]).allows_route(&Method::GET, "/api/dashboard/overview"));
     }
 
     #[test]
