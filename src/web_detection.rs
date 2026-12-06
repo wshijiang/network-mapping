@@ -6,8 +6,8 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::LazyLock;
 
-pub(crate) const RULESET_REVISION: i64 = 8;
-pub(crate) const RULESET_VERSION: &str = "2026-12-06.8";
+pub(crate) const RULESET_REVISION: i64 = 9;
+pub(crate) const RULESET_VERSION: &str = "2026-12-06.9";
 const MAX_BODY: usize = 256 * 1024;
 const MAX_FEATURES: usize = 512;
 const MAX_TEXT: usize = 4096;
@@ -507,26 +507,46 @@ impl<'a> ResponseView<'a> {
         let git_advertisement =
             body.and_then(|body| protocol::git_advertisement_feature(&content_types, body));
         let media_type = media_types.first().filter(|_| media_types.len() == 1);
-        let explicitly_opensearch = body.is_some_and(elasticsearch::explicitly_opensearch)
-            || headers.iter().any(|h| {
-                h.name == "x-elastic-product"
-                    && h.values.iter().any(|v| v.trim() != "Elasticsearch")
+        let json_type = media_types.len() == 1
+            && media_types.first().is_some_and(|t| {
+                matches!(
+                    t.as_str(),
+                    "application/json"
+                        | "application/vnd.elasticsearch+json"
+                        | "application/vnd.opensearch+json"
+                )
             });
-        let mut elasticsearch_json = None;
-        let mut opensearch_json = None;
-        if complete {
-            match media_type.map(String::as_str) {
-                Some("application/json") if explicitly_opensearch => {
-                    opensearch_json = body.and_then(elasticsearch::opensearch_feature);
-                }
-                Some("application/json" | "application/vnd.elasticsearch+json")
-                    if !explicitly_opensearch =>
-                {
-                    elasticsearch_json = body.and_then(elasticsearch::root_feature);
-                }
-                _ => {}
+        let search_engine = if json_type && complete {
+            body.and_then(elasticsearch::root_feature)
+        } else {
+            None
+        };
+        let elastic_product_headers = headers
+            .iter()
+            .filter(|h| h.name == "x-elastic-product")
+            .flat_map(|h| h.values.iter().copied());
+        let conflicting_elastic_header = elastic_product_headers
+            .clone()
+            .any(|v| v.trim() != "Elasticsearch");
+        let explicitly_opensearch =
+            body.is_some_and(elasticsearch::explicitly_opensearch) || conflicting_elastic_header;
+        let (elasticsearch_json, opensearch_json) = match search_engine {
+            Some(elasticsearch::RootFeature::Elasticsearch(value))
+                if !media_types.contains("application/vnd.opensearch+json") =>
+            {
+                (Some(value), None)
             }
-        }
+            Some(elasticsearch::RootFeature::OpenSearch(value))
+                if response.get("status_code").and_then(Value::as_u64) == Some(200)
+                    && !media_types.contains("application/vnd.elasticsearch+json")
+                    && !elastic_product_headers
+                        .clone()
+                        .any(|v| v.trim() != "OpenSearch") =>
+            {
+                (None, Some(value))
+            }
+            _ => (None, None),
+        };
         let actuator_links = if complete
             && media_type.is_some_and(|t| {
                 matches!(

@@ -4,7 +4,7 @@
 
 ## 当前支持目录
 
-当前内置 **149 条规则、113 种技术**，规则版本 `2026-12-06.8`。以下目录由既有技术和本次新增技术组成，命中取决于保留的具体响应。
+当前内置 **149 条规则、113 种技术**，规则版本 `2026-12-06.9`。以下目录由既有技术和本次新增技术组成，命中取决于保留的具体响应。
 
 | 组件 ID | 技术 | 类别 | 证据类型 |
 | --- | --- | --- | --- |
@@ -32,6 +32,7 @@
 | `drupal` | Drupal | `cms` | HTML 标记或资源路径 |
 | `echarts` | ECharts | `javascript_library` | HTML 标记或资源路径 |
 | `elasticsearch` | Elasticsearch | `database` | 产品响应头、结构化根 JSON |
+| `opensearch` | OpenSearch | `database` | 完整 HTTP 200 结构化根 JSON |
 | `element-plus` | Element Plus | `ui_library` | HTML 标记或资源路径 |
 | `envoy` | Envoy | `web_server` | 指定响应头 |
 | `express` | Express | `backend_framework` | 指定响应头 |
@@ -113,7 +114,6 @@
 
 | 组件 ID | 技术 | 类别 | 证据 |
 | --- | --- | --- | --- |
-| `opensearch` | OpenSearch REST | `database` | 完整根 JSON 中的分发标记、固定 tagline、版本和构建信息 |
 | `spring-boot-actuator` | Spring Boot Actuator | `application` | 专用媒体类型与管理端点发现链接 |
 | `mediawiki` | MediaWiki | `cms` | 产品 generator 声明 |
 | `discourse` | Discourse | `application` | 产品 generator 声明 |

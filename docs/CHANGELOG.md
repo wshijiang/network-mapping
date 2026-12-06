@@ -4,7 +4,23 @@
 
 ## 未发布
 
-- **技术栈规则修订 8** 新增 OpenSearch REST、Spring Boot Actuator、MediaWiki、Discourse、Moodle、Keycloak、Phoenix LiveView、Blazor、HAProxy Stats、Traefik Dashboard、Shiny、JupyterHub 和 FastAPI 默认文档页识别。内置目录现有 149 条规则、113 种技术，升级后分批重算历史服务响应。[识别目录与查询](WEB_TECHNOLOGY_CATALOG.md#本次新增技术)
+- **扩展传输协议任务** UDP 默认协议增加 `quic`、`dtls`、`tftp`。服务端支持 Elasticsearch 兼容 Transport 定向盘点，为支持 38 个候选的节点更新系统默认探测预算。[部署说明](SERVICE_PROTOCOLS.md)
+
+- **HTTP/3 UDP 任务** 默认候选加入 `http3`，预览与调度检查节点能力。包含 HTTP/3 的 UDP 任务可配置 TLS 服务名和公开 CA。[任务说明](SERVICE_PROTOCOLS.md#udp-主动任务)
+
+- **服务识别默认配置** TCP 自动候选预算和配置上限更新为 37，单次探测默认 10 秒。未被管理员修改的既有默认配置按节点能力更新并写入配置历史。[使用与升级](SERVICE_PROTOCOLS.md#tcp-任务)
+
+- **扩展服务盘点** 创建、预览及调度纳入新增 UDP 默认候选 SNMPv3、CoAP、RPCbind v4 与 SQL Browser，并支持 TCP 盘点中的 TDS 和 RPCbind。[协议矩阵](SERVICE_PROTOCOLS.md#支持矩阵)
+
+- **UDP 任务使用说明** 补充协议顺序及首个匹配的行为。升级配套扫描节点后，每个 UDP 端点确认首个服务即结束该端点的探测。[任务说明](SERVICE_PROTOCOLS.md#udp-主动任务)
+
+- **LDAP 与 AMQP 资产盘点** 预览和创建支持显式选择 LDAP、LDAPS、AMQP 和 AMQPS，并按节点能力、明确 TCP 端口和探测预算调度。[任务示例](SERVICE_PROTOCOLS.md#tcp-任务)
+
+- **OpenSearch REST 技术栈** Web 规则修订 8 从已有 HTTP/HTTPS 响应识别 OpenSearch，支持 `tech = opensearch` 和版本查询。[识别与历史回填](WEB_DETECTION.md#elasticsearch-与-opensearch-rest)
+
+- **NTP 与 STUN UDP 任务** 创建和预览允许显式选择 `ntp`、`stun`，按节点声明的协议和探测预算调度。[任务示例与升级顺序](SERVICE_PROTOCOLS.md#udp-主动任务)
+
+- **技术栈规则修订 9** 新增 Spring Boot Actuator、MediaWiki、Discourse、Moodle、Keycloak、Phoenix LiveView、Blazor、HAProxy Stats、Traefik Dashboard、Shiny、JupyterHub 和 FastAPI 默认文档页识别。内置目录现有 149 条规则、113 种技术，升级后分批重算历史服务响应。[识别目录与查询](WEB_TECHNOLOGY_CATALOG.md#本次新增技术)
 
 - **技术栈使用说明** 补充服务端异步识别、历史证据回填、网页资产检索和端口证据入口的当前行为。[技术栈识别](WEB_DETECTION.md)
 

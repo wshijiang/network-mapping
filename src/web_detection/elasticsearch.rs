@@ -1,4 +1,4 @@
-//! Bounded Elasticsearch REST markers; no cluster names, IDs or error bodies leave this parser.
+//! Bounded search-engine REST markers, excluding cluster and node identifiers.
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -25,36 +25,33 @@ fn release_number(value: &str) -> bool {
             .all(|p| !p.is_empty() && p.len() <= 3 && p.bytes().all(|b| b.is_ascii_digit()))
 }
 
-pub(super) fn root_feature(body: &str) -> Option<String> {
+pub(super) enum RootFeature {
+    Elasticsearch(String),
+    OpenSearch(String),
+}
+
+const OPENSEARCH_TAGLINE: &str = "The OpenSearch Project: https://opensearch.org/";
+
+pub(super) fn root_feature(body: &str) -> Option<RootFeature> {
     let root: RootInfo = serde_json::from_str(body).ok()?;
-    if root.tagline != "You Know, for Search"
-        || root
-            .version
-            .distribution
-            .as_deref()
-            .is_some_and(|v| v != "elasticsearch")
+    let version = root.version;
+    if !release_number(&version.number)
+        || !release_number(&version.lucene_version)
+        || !(7..=64).contains(&version.build_hash.len())
+        || !version.build_hash.bytes().all(|b| b.is_ascii_hexdigit())
     {
         return None;
     }
-    search_version(&root.version).map(|version| format!("Elasticsearch {version}"))
-}
-
-pub(super) fn opensearch_feature(body: &str) -> Option<String> {
-    let root: RootInfo = serde_json::from_str(body).ok()?;
-    if root.tagline != "The OpenSearch Project: https://opensearch.org/"
-        || root.version.distribution.as_deref() != Some("opensearch")
-    {
-        return None;
+    match (root.tagline.as_str(), version.distribution.as_deref()) {
+        ("You Know, for Search", None | Some("elasticsearch")) => Some(RootFeature::Elasticsearch(
+            format!("Elasticsearch {}", version.number),
+        )),
+        (OPENSEARCH_TAGLINE, Some("opensearch")) => Some(RootFeature::OpenSearch(format!(
+            "OpenSearch {}",
+            version.number
+        ))),
+        _ => None,
     }
-    search_version(&root.version).map(|version| format!("OpenSearch {version}"))
-}
-
-fn search_version(version: &VersionInfo) -> Option<&str> {
-    (release_number(&version.number)
-        && release_number(&version.lucene_version)
-        && (7..=64).contains(&version.build_hash.len())
-        && version.build_hash.bytes().all(|b| b.is_ascii_hexdigit()))
-    .then_some(version.number.as_str())
 }
 
 pub(super) fn explicitly_opensearch(body: &str) -> bool {
@@ -64,6 +61,5 @@ pub(super) fn explicitly_opensearch(body: &str) -> bool {
     root.pointer("/version/distribution")
         .and_then(Value::as_str)
         == Some("opensearch")
-        || root.get("tagline").and_then(Value::as_str)
-            == Some("The OpenSearch Project: https://opensearch.org/")
+        || root.get("tagline").and_then(Value::as_str) == Some(OPENSEARCH_TAGLINE)
 }

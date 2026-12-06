@@ -92,12 +92,12 @@ has_endpoint(port = 8443 AND tech = nextjs)
 
 当前结果仍使用 IP 端点视角。关于证据解析、规则组合和历史回填，见 [开发与维护](WEB_DETECTION_DEVELOPMENT.md)。
 
-## Elasticsearch REST
+## Elasticsearch 与 OpenSearch REST
 
-新增数据库类别，复用 HTTP/HTTPS 证据，服务标签继续保持 http/https。产品响应头与结构化根 JSON 分别提供产品及版本线索；明确 OpenSearch、普通产品文字和端口号不能产生 Elasticsearch 结论。认证响应仅有产品头时版本为空；截断不补全版本。原生 TCP/TLS Transport 与 UDP 尚未开放，见[分批计划](SERVICE_DETECTION_ROADMAP.md)。
+两种产品位于「Web 技术栈」的数据库类别，应用协议仍显示 HTTP 或 HTTPS。Elasticsearch 的产品响应头可以确认产品，完整的根 JSON 可提供版本。OpenSearch 需要完整的 HTTP 200 JSON 根响应，其中发行标识、产品说明、版本字段和构建哈希一致。与 Elasticsearch 产品头冲突时保留未确认结果。证据只保留固定产品标记和版本，规则升级会按已有 Web 技术栈回填链路重新处理已保存的响应。
 
-## OpenSearch REST 与 Spring Boot Actuator
+Elasticsearch Transport 是用于节点间通信的独立 TCP 协议。现有观察中的端口、通用 TLS 以及 REST JSON 都不足以确认 Transport。TLS 端点按已有协议证据展示。[OpenSearch 集群信息 API](https://docs.opensearch.org/latest/api-reference/cluster-api/info/) · [Elasticsearch 网络接口](https://www.elastic.co/docs/reference/elasticsearch/configuration-reference/networking-settings)
 
-OpenSearch REST 根据完整根 JSON 中的分发标记、固定 tagline、版本字段和构建哈希识别。可使用 `tech = opensearch` 或 `tech = "opensearch@3.3.0"`。规则只保留产品标记和明确版本。
+## Spring Boot Actuator
 
 Spring Boot Actuator 根据专用 v2 或 v3 媒体类型和管理端点发现响应识别。该响应包含 `self` 和至少一个同源的 `health`、`info` 或 `metrics` 子链接。`tech = spring-boot-actuator` 查询的是这类已观察到的响应。证据不保存链接，媒体类型的版本也不作为 Spring Boot 软件版本。

@@ -1215,6 +1215,17 @@
     "usage": "response_marker"
   },
   {
+    "id": "opensearch-root-json",
+    "technology": "opensearch",
+    "name": "OpenSearch",
+    "category": "database",
+    "source": "opensearch_json",
+    "pattern": "^OpenSearch ([0-9]{1,3}\\.[0-9]{1,3}\\.[0-9]{1,3}(?:-SNAPSHOT)?)$",
+    "version_group": 1,
+    "confidence": "high",
+    "usage": "response_marker"
+  },
+  {
     "id": "tomcat-server",
     "technology": "tomcat",
     "name": "Apache Tomcat",
@@ -2018,17 +2029,6 @@
       }
     ],
     "confidence": "medium",
-    "usage": "response_marker"
-  },
-  {
-    "id": "opensearch-rest-json",
-    "technology": "opensearch",
-    "name": "OpenSearch",
-    "category": "database",
-    "source": "opensearch_json",
-    "pattern": "^OpenSearch ([0-9]{1,3}(?:\\.[0-9]{1,3}){2}(?:-SNAPSHOT)?)$",
-    "version_group": 1,
-    "confidence": "high",
     "usage": "response_marker"
   },
   {
