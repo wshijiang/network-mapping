@@ -41,13 +41,13 @@
 
 ## 覆盖范围与边界
 
-当前内置 136 条规则，覆盖 100 种技术。完整类别、组件 ID、MinIO/S3 区分及分批状态见
+当前内置 149 条规则，覆盖 113 种技术。完整类别、组件 ID、MinIO/S3 区分及分批状态见
 [技术栈目录](WEB_TECHNOLOGY_CATALOG.md)。规则清单以 [rules.json](../src/web_detection/rules.json) 为准；
 列表不代表每个产品在所有部署下都可被识别。
 
 识别来源包括白名单响应头、Cookie **名称**、HTML generator、页面标题、HTML class 标记、明确 DOM 标记及脚本/样式资源路径；通用 S3 和 Git 服务还校验限定的协议响应结构。
 MinIO 产品身份、S3 兼容性、GitLab 产品与 Git smart HTTP 服务分别判断，详见[技术目录](WEB_TECHNOLOGY_CATALOG.md)。
-普通正文中提及产品名称、注释、未知协议内容、资源 URL 的主机名及查询参数不参与技术匹配。
+普通正文中提及产品名称、注释和未知协议内容不参与技术匹配。资源规则仅检查 URL 路径。FastAPI 默认文档页另使用固定官方图标的 HTML 属性作为组合标记。
 版本仅来自明确的版本捕获；缺少版本返回 `null`，存在多个版本时 `version_conflict=true`，
 不选择其中一个作为确定版本。不同框架可以共存。
 
@@ -60,6 +60,9 @@ MinIO 产品身份、S3 兼容性、GitLab 产品与 Git smart HTTP 服务分别
 ```text
 tech = elasticsearch
 tech = "elasticsearch@8.19.0"
+tech = opensearch
+tech = "opensearch@3.3.0"
+tech = spring-boot-actuator
 tech = nginx
 tech = minio
 tech = s3
@@ -92,3 +95,9 @@ has_endpoint(port = 8443 AND tech = nextjs)
 ## Elasticsearch REST
 
 新增数据库类别，复用 HTTP/HTTPS 证据，服务标签继续保持 http/https。产品响应头与结构化根 JSON 分别提供产品及版本线索；明确 OpenSearch、普通产品文字和端口号不能产生 Elasticsearch 结论。认证响应仅有产品头时版本为空；截断不补全版本。原生 TCP/TLS Transport 与 UDP 尚未开放，见[分批计划](SERVICE_DETECTION_ROADMAP.md)。
+
+## OpenSearch REST 与 Spring Boot Actuator
+
+OpenSearch REST 根据完整根 JSON 中的分发标记、固定 tagline、版本字段和构建哈希识别。可使用 `tech = opensearch` 或 `tech = "opensearch@3.3.0"`。规则只保留产品标记和明确版本。
+
+Spring Boot Actuator 根据专用 v2 或 v3 媒体类型和管理端点发现响应识别。该响应包含 `self` 和至少一个同源的 `health`、`info` 或 `metrics` 子链接。`tech = spring-boot-actuator` 查询的是这类已观察到的响应。证据不保存链接，媒体类型的版本也不作为 Spring Boot 软件版本。

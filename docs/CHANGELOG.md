@@ -4,6 +4,8 @@
 
 ## 未发布
 
+- **技术栈规则修订 8** 新增 OpenSearch REST、Spring Boot Actuator、MediaWiki、Discourse、Moodle、Keycloak、Phoenix LiveView、Blazor、HAProxy Stats、Traefik Dashboard、Shiny、JupyterHub 和 FastAPI 默认文档页识别。内置目录现有 149 条规则、113 种技术，升级后分批重算历史服务响应。[识别目录与查询](WEB_TECHNOLOGY_CATALOG.md#本次新增技术)
+
 - **技术栈使用说明** 补充服务端异步识别、历史证据回填、网页资产检索和端口证据入口的当前行为。[技术栈识别](WEB_DETECTION.md)
 
 - **SSE 状态一致性** 维护任务计数在执行实例的运行状态或维护保留状态变化时推送更新，覆盖父任务汇总未变化的场景。规则管理查询在返回前加载对应已发布规则，跨实例仅更新新数据的发布也会立即显示当前加载版本；版本与摘要未变化时继续使用轻量查询。[部署说明](DEPLOYMENT.md#资源状态实时更新sse)

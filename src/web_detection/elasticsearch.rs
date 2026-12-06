@@ -27,20 +27,34 @@ fn release_number(value: &str) -> bool {
 
 pub(super) fn root_feature(body: &str) -> Option<String> {
     let root: RootInfo = serde_json::from_str(body).ok()?;
-    let version = root.version;
     if root.tagline != "You Know, for Search"
-        || version
+        || root
+            .version
             .distribution
             .as_deref()
             .is_some_and(|v| v != "elasticsearch")
-        || !release_number(&version.number)
-        || !release_number(&version.lucene_version)
-        || !(7..=64).contains(&version.build_hash.len())
-        || !version.build_hash.bytes().all(|b| b.is_ascii_hexdigit())
     {
         return None;
     }
-    Some(format!("Elasticsearch {}", version.number))
+    search_version(&root.version).map(|version| format!("Elasticsearch {version}"))
+}
+
+pub(super) fn opensearch_feature(body: &str) -> Option<String> {
+    let root: RootInfo = serde_json::from_str(body).ok()?;
+    if root.tagline != "The OpenSearch Project: https://opensearch.org/"
+        || root.version.distribution.as_deref() != Some("opensearch")
+    {
+        return None;
+    }
+    search_version(&root.version).map(|version| format!("OpenSearch {version}"))
+}
+
+fn search_version(version: &VersionInfo) -> Option<&str> {
+    (release_number(&version.number)
+        && release_number(&version.lucene_version)
+        && (7..=64).contains(&version.build_hash.len())
+        && version.build_hash.bytes().all(|b| b.is_ascii_hexdigit()))
+    .then_some(version.number.as_str())
 }
 
 pub(super) fn explicitly_opensearch(body: &str) -> bool {
