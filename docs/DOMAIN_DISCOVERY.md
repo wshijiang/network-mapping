@@ -55,7 +55,7 @@
 - `GET/POST /api/discovery-wordlists`、`DELETE /api/discovery-wordlists/{id}`（字典管理）。
 - `GET/POST /api/domain-scopes`；`GET/PUT/DELETE /api/domain-scopes/{id}`（PUT 需 `revision`）。
 - `POST /api/domain-scopes/{id}/runs`（`modules` 可选）；`GET /api/domain-scopes/{id}/runs`；`GET /api/domain-scopes/{id}/overview`。
-- `GET /api/domain-assets/search?q=&scope=&sort=&order=&after=&size=`：查询语法字段 `domain`（支持 `*.example.com`）、`suffix`、`label`、`status`、`source`、`confidence`、`depth`、`first_seen`、`last_seen`、`last_resolved`、`ip`（地址或网段）、`cname`、`authorized`、`scope`；操作符与全局搜索一致；`after` 为上一页返回的 `next`。
+- `GET /api/domain-assets/search?q=&scope=&sort=&order=&after=&size=`：查询语法字段 `domain`（支持 `*.example.com`）、`suffix`、`label`、`status`、`source`、`confidence`、`depth`、`first_seen`、`last_seen`、`last_resolved`、`ip`（地址或网段）、`cname`、`authorized`、`scope`；操作符与全局搜索一致；`after` 为上一页返回的 `next`。字段可带 `domain_asset.` 前缀；搜索页的“域名资产”模式调用该接口，见 [SEARCH_SYNTAX](SEARCH_SYNTAX.md#10-域名资产搜索)。
 - `GET /api/domain-scopes/{id}/assets/{domain}`；`POST .../assets/import`（1～10000）；`POST .../assets/resolve`（1～500）。
 - `GET /api/domain-scopes/{id}/diff?since=`（`24h`/`7d`/`2w` 或 RFC 3339，最多回溯 90 天）：返回新增资产、状态变化与消失（`unresolved`/`stale`）资产，各最多 200 条与总数。
 - `GET /api/domain-scopes/{id}/export?q=&format=csv|json`：按查询语法同步导出，最多 50,000 行（超出时响应头 `X-Export-Truncated: true`），写入审计 `domain_scope.export`。
