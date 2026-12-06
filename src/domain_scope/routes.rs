@@ -765,7 +765,7 @@ async fn export(
             String::from_utf8(writer.into_inner().map_err(|_| Error::unavailable())?)
                 .map_err(|_| Error::unavailable())?
         };
-        let mut event = crate::audit::AuditEvent::user("data", "domain_scope.export", "success", &user)
+        let mut event = crate::audit::AuditEvent::user("data_access", "domain_scope.export", "success", &user)
             .resource("domain_scope", id.to_string());
         event.metadata = json!({"rows": written, "truncated": truncated, "format": if json_lines { "json" } else { "csv" },
                                 "scope_owner": row.get::<_, i32>("owner_id")});
