@@ -4,9 +4,13 @@
 
 ## 识别在哪里执行
 
-扫描器负责采集，服务端负责识别。当前版本复用 zgrab2 已上传的 HTTP/HTTPS 响应，
-不增加目标请求、不执行网页脚本，也不改变扫描计划或结果协议。需要开启服务识别，
-仅端口任务没有新的 HTTP 证据。规则更新后可以重新处理历史证据，无需重新访问目标。
+开启服务识别后，扫描器上传服务响应。服务端异步读取其中的 `http`、`https` 和 `doh`
+响应证据，应用内置规则，并把组件、明确版本、置信等级和证据写入端点索引的 `web` 字段。
+仅端口任务不会产生新的 HTTP 证据。规则更新可直接重算已保存的证据，无需重新访问目标。
+
+扫描器的网页内容富化是独立采集阶段，可以额外请求 favicon、同源 JS 和落地页。它上传的
+`web_assets` 用于网页资产展示和 `icon_md5`、`js_name`、`js_md5` 等检索字段。
+技术栈规则从已保存的服务响应提取特征，资源规则匹配 HTML 引用的路径。
 
 首版的识别对象是 **IP 端点的 HTTP 响应视角**（`inference_scope=ip_endpoint`）。
 现有扫描器未完整传递域名 Host/SNI；同一 IP 上不同域名可能使用不同应用。
@@ -14,13 +18,13 @@
 
 ## 查看结果
 
-搜索结果、任务详情端口表和资产详情端口表提供“Web 技术栈”。展开后可查看组件、版本、
-置信等级、证据类型、规则 ID、字段路径、原始观察引用及证据时间。
+搜索结果、任务详情端口表和资产详情端口表的「技术栈」列展示组件摘要。展开资产详情的端口行，
+可在「技术栈」区查看版本、置信等级、证据类型、规则 ID、字段路径、原始观察引用及证据时间。
 搜索页导出当前页 CSV 时同时导出技术栈、识别状态、证据时间、过期标记和规则版本。
 
 控制台在技术名称前展示本地 SVG，搜索、资产详情及任务详情共用相同组件。品牌或家族
 图标与通用服务符号的范围、来源和许可见
-[Web 技术标签图标](https://github.com/wshijiang/network-mapping-vue/blob/feat/web-technology-detection/docs/WEB_TECHNOLOGY_ICONS.md)。
+[Web 技术标签图标](https://github.com/wshijiang/network-mapping-vue/blob/main/docs/WEB_TECHNOLOGY_ICONS.md)。
 图标不参与服务端识别，不改变 `tech` 搜索语义；通用 S3 使用存储符号，不表示 AWS 产品身份。
 
 | 状态 | 含义 |
@@ -83,8 +87,7 @@ has_endpoint(port = 8443 AND tech = nextjs)
 添加 `web` mapping；历史成功执行会分批入队，正常服务不向 PostgreSQL 写扫描事实。
 不需要升级扫描器。原始 observation、上传回执和 checksum 保持不变。
 
-当前版本尚未实现域名虚拟主机建模、额外 JS/CSS/favicon 下载、Nuclei 独立技术结果或浏览器
-运行时识别；分阶段演进见 [开发与维护](WEB_DETECTION_DEVELOPMENT.md)。
+当前结果仍使用 IP 端点视角。关于证据解析、规则组合和历史回填，见 [开发与维护](WEB_DETECTION_DEVELOPMENT.md)。
 
 ## Elasticsearch REST
 
