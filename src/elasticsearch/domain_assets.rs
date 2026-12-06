@@ -1332,6 +1332,115 @@ mod tests {
 
     #[tokio::test]
     #[ignore = "requires STORAGE_TEST_CONFIG_PATH and creates isolated local ES resources"]
+    async fn live_tls_san_reads_certificate_names_of_endpoints_in_networks() {
+        use crate::domain_scope::feedback;
+        let config_path = std::env::var("STORAGE_TEST_CONFIG_PATH").expect("test config path");
+        let mut config = crate::config::Config::from_file(config_path).elasticsearch;
+        config.current_endpoint_index = format!("nm-test-endpoints-{}", Uuid::new_v4().simple());
+        let endpoint_index = config.current_endpoint_index.clone();
+        let service = ElasticsearchService::new(config).unwrap();
+        service.open_api_test_ready();
+        let outcome = async {
+            service
+                .ensure_named_index(
+                    &endpoint_index,
+                    &super::super::scan_endpoint_index_definition(0),
+                )
+                .await
+                .unwrap();
+            // (ip, scope, names): only global-scope endpoints inside the
+            // authorized network contribute.
+            let endpoints = [
+                (
+                    "203.0.113.5",
+                    "global",
+                    json!(["www.example.com", "*.example.com", "login.partner.net"]),
+                ),
+                (
+                    "203.0.113.6",
+                    "global",
+                    json!(["WWW.example.com", "static.cdn-shared.net", "203.0.113.6"]),
+                ),
+                ("198.51.100.9", "global", json!(["outside.example.com"])),
+                ("203.0.113.7", "user", json!(["private-scope.example.com"])),
+            ];
+            for (i, (ip, scope_type, names)) in endpoints.iter().enumerate() {
+                let doc = json!({"scope_type": scope_type, "scope_id": 0, "endpoint_key": format!("{ip}:443"),
+                    "ip": ip, "port": 443, "tls_names": names, "last_seen": Utc::now()});
+                service
+                    .send_json_request(
+                        ElasticsearchOperation::BulkWrite,
+                        Method::PUT,
+                        &format!("/{endpoint_index}/_doc/{i}?refresh=true"),
+                        |r| r.json(&doc),
+                    )
+                    .await
+                    .unwrap();
+            }
+            let (names, truncated) = service
+                .certificate_names_in_networks(&["203.0.113.0/24".to_owned()], 1_000)
+                .await
+                .unwrap();
+            assert!(!truncated);
+            let mut names: Vec<&str> = names.iter().map(|(name, _)| name.as_str()).collect();
+            names.sort_unstable();
+            assert_eq!(
+                names,
+                vec![
+                    "*.example.com",
+                    "203.0.113.6",
+                    "login.partner.net",
+                    "static.cdn-shared.net",
+                    "www.example.com"
+                ],
+                "names are lowercased, distinct and limited to global endpoints in the network"
+            );
+
+            let config = crate::domain_scope::ScopeConfig {
+                domains: ["example.com".into()].into(),
+                authorized_cidrs: vec!["203.0.113.0/24".parse().unwrap()],
+                ..Default::default()
+            }
+            .normalize()
+            .unwrap();
+            let output =
+                feedback::tls_san(&service, &config, 1_000, &["cdn-shared.net".to_owned()])
+                    .await
+                    .unwrap();
+            let assets: Vec<(&str, u8)> = output
+                .assets
+                .iter()
+                .map(|asset| (asset.domain.as_str(), asset.depth))
+                .collect();
+            assert_eq!(assets, vec![("example.com", 1), ("www.example.com", 1)]);
+            let roots: Vec<(&str, bool)> = output
+                .relations
+                .iter()
+                .map(|relation| (relation.root.as_str(), relation.strong))
+                .collect();
+            assert_eq!(
+                roots,
+                vec![("partner.net", true)],
+                "shared infrastructure and IP literals never become related roots"
+            );
+        };
+        let result =
+            futures_util::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(outcome)).await;
+        let _ = service
+            .send_json_request(
+                ElasticsearchOperation::IndexAdmin,
+                Method::DELETE,
+                &format!("/{endpoint_index}"),
+                |r| r,
+            )
+            .await;
+        if let Err(panic) = result {
+            std::panic::resume_unwind(panic);
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires STORAGE_TEST_CONFIG_PATH and creates isolated local ES resources"]
     async fn live_status_changes_are_timestamped_and_stale_assets_are_marked() {
         use crate::domain_scope::{AssetUpsert, DnsResolution};
         let config_path = std::env::var("STORAGE_TEST_CONFIG_PATH").expect("test config path");
