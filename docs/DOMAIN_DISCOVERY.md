@@ -29,6 +29,15 @@
 - **执行与回收**：任务以 `dns_enum` 档位派发给声明该能力的扫描器（无可用扫描器/队列满时作业重试）。扫描器随机探测泛解析并丢弃完全落入泛解析答案的命中，只上传真实命中；服务端放行父域之下的任意名称。任务完成后调度器按 `last_task_id` 取回命中，写为资产（来源 `bruteforce` / `permutation`，置信度随解析成功提高）并直接回写解析结果。
 - 与计划的差异：字典切片随任务内联下发（不再提供扫描器下载接口）；泛解析探测与过滤只在扫描器内完成，服务端不保存 `domain_wildcard_zone`；AXFR、PTR、`web_harvest`、`nsec_walk` 与扫描器本地 `dns.enum_*` 开关尚未实现。
 
+### 生命周期与变化
+
+- 资产的 `status_changed_at` 记录每次状态迁移（新建、解析成功、连续 3 次无法解析后的 `unresolved`、排除/恢复、`stale`），`diff` 接口据此回答"新增了什么、什么消失了"。
+- 超过 `budget.stale_days`（默认 30，1～3650）未被任何来源看到且不是 `resolved`/`excluded` 的资产由调度器每 30 分钟扫描一次标记为 `stale`。
+
+### 命令行
+
+`network_mapping_server domain-scope list [--json]`、`show <ID>`、`run <ID> [--module <M>…]`、`roots <ID> [--status S]`、`wordlists`。仅需 PostgreSQL；`run` 只排队作业，由运行中的服务器执行并写入审计（`actor=cli`）。
+
 ### 调度
 
 `domain-scope-scheduler` 每 5 秒运行（会话级 advisory lock 保证单实例）：撤销修订已变化的作业与任务 → 清理已删除范围的资产 → 应用新修订的种子与排除 → 回写已完成任务 → 按周期排队模块作业 → 为到期资产生成 DNS 解析任务（`dns_records`）→ 为授权网段内已解析资产生成端口扫描任务（`port_only`）。任务以范围所有者身份创建，`generation_strategy='domain_scope'`；`dns_scan_task_enabled` 在领取、续租与入库时校验范围修订、模式、域名边界与 IP 授权（范围授权网段 ∩ 平台 DNS 后续扫描策略）。全局上限：自动模块作业 8 个，DNS 与端口任务各 100 个。
@@ -48,6 +57,9 @@
 - `POST /api/domain-scopes/{id}/runs`（`modules` 可选）；`GET /api/domain-scopes/{id}/runs`；`GET /api/domain-scopes/{id}/overview`。
 - `GET /api/domain-assets/search?q=&scope=&sort=&order=&after=&size=`：查询语法字段 `domain`（支持 `*.example.com`）、`suffix`、`label`、`status`、`source`、`confidence`、`depth`、`first_seen`、`last_seen`、`last_resolved`、`ip`（地址或网段）、`cname`、`authorized`、`scope`；操作符与全局搜索一致；`after` 为上一页返回的 `next`。
 - `GET /api/domain-scopes/{id}/assets/{domain}`；`POST .../assets/import`（1～10000）；`POST .../assets/resolve`（1～500）。
+- `GET /api/domain-scopes/{id}/diff?since=`（`24h`/`7d`/`2w` 或 RFC 3339，最多回溯 90 天）：返回新增资产、状态变化与消失（`unresolved`/`stale`）资产，各最多 200 条与总数。
+- `GET /api/domain-scopes/{id}/export?q=&format=csv|json`：按查询语法同步导出，最多 50,000 行（超出时响应头 `X-Export-Truncated: true`），写入审计 `domain_scope.export`。
+- `GET /api/domain-scopes/{id}/related-roots`、`POST …/related-roots/{root}`、`GET/POST /api/discovery-wordlists`、`DELETE /api/discovery-wordlists/{id}`。
 - SSE：`/api/domain-scopes/events`、`/api/domain-scopes/{id}/events`。
 
 迁移脚本 `source/database/migrate_domain_scope.sql` 幂等。PostgreSQL 集成测试：`STORAGE_TEST_DATABASE_URL=... cargo test --lib domain_scope -- --ignored`。

@@ -2947,6 +2947,11 @@ pub enum ServerCommand {
         #[command(subcommand)]
         command: crate::federation::cli::FederationCommand,
     },
+    /// 域名发现范围（仅需 PostgreSQL，作业由运行中的服务器执行）
+    DomainScope {
+        #[command(subcommand)]
+        command: crate::domain_scope::cli::DomainScopeCommand,
+    },
     /// 扫描器运行时配置 · 网页内容富化 / JARM（仅需 PostgreSQL，下一任务边界应用）
     ScannerConfig {
         #[command(subcommand)]

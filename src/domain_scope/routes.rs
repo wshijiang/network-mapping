@@ -578,6 +578,221 @@ async fn related_root_action(
     )
 }
 
+/// `24h`, `7d`, `2w` or an RFC 3339 timestamp, at most 90 days back.
+fn parse_since(value: Option<&str>) -> Result<chrono::DateTime<chrono::Utc>> {
+    let now = chrono::Utc::now();
+    let Some(value) = value.map(str::trim).filter(|value| !value.is_empty()) else {
+        return Ok(now - chrono::Duration::hours(24));
+    };
+    let relative = value
+        .char_indices()
+        .last()
+        .and_then(|(index, unit)| {
+            let amount: i64 = value[..index].parse().ok()?;
+            match unit {
+                'h' => Some(chrono::Duration::hours(amount)),
+                'd' => Some(chrono::Duration::days(amount)),
+                'w' => Some(chrono::Duration::weeks(amount)),
+                _ => None,
+            }
+        })
+        .map(|age| now - age);
+    let since = relative
+        .or_else(|| {
+            chrono::DateTime::parse_from_rfc3339(value)
+                .ok()
+                .map(|time| time.with_timezone(&chrono::Utc))
+        })
+        .ok_or(Error::bad("invalid_since"))?;
+    if since > now || now - since > chrono::Duration::days(90) {
+        return Err(Error::bad("invalid_since"));
+    }
+    Ok(since)
+}
+
+#[derive(Deserialize)]
+struct DiffQuery {
+    since: Option<String>,
+}
+
+async fn diff_section(es: &ElasticsearchService, scope: Uuid, filter: Value) -> Result<Value> {
+    let result = es
+        .domain_asset_search(&json!({
+            "size": 200, "track_total_hits": true,
+            "query": {"bool": {"filter": [{"term": {"scope_id": scope}}, filter]}},
+            "sort": [{"status_changed_at": "desc"}, {"domain": "asc"}],
+            "_source": ["domain", "status", "sources", "suffix", "confidence", "first_seen_at", "status_changed_at", "addresses"]
+        }))
+        .await
+        .map_err(es_error)?;
+    let items: Vec<Value> = result
+        .pointer("/hits/hits")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .map(|hit| hit["_source"].clone())
+        .collect();
+    Ok(json!({"count": result.pointer("/hits/total/value"), "items": items}))
+}
+
+/// New assets and status changes since a point in time (plan §10 `diff`).
+async fn diff(
+    req: HttpRequest,
+    pool: web::Data<Pool>,
+    es: web::Data<ElasticsearchService>,
+    user: UserBaseI,
+    id: web::Path<Uuid>,
+    query: web::Query<DiffQuery>,
+) -> HttpResponse {
+    let viewer = Viewer::from_request(&req, &user);
+    respond(async {
+        store::visible(&pool.get().await?, &viewer, *id).await?;
+        require_es(&es)?;
+        let since = parse_since(query.since.as_deref())?;
+        let new = diff_section(&es, *id, json!({"range": {"first_seen_at": {"gte": since}}})).await?;
+        let changed = diff_section(&es, *id, json!({"bool": {
+            "filter": [{"range": {"status_changed_at": {"gte": since}}}, {"range": {"first_seen_at": {"lt": since}}}]
+        }})).await?;
+        let disappeared = diff_section(&es, *id, json!({"bool": {
+            "filter": [{"range": {"status_changed_at": {"gte": since}}}, {"terms": {"status": ["unresolved", "stale"]}},
+                       {"range": {"first_seen_at": {"lt": since}}}]
+        }})).await?;
+        Ok(json!({"since": since, "new": new, "changed": changed, "disappeared": disappeared}))
+    }.await)
+}
+
+#[derive(Deserialize)]
+struct ExportQuery {
+    #[serde(default)]
+    q: String,
+    #[serde(default)]
+    format: String,
+}
+
+const EXPORT_LIMIT: usize = 50_000;
+const EXPORT_COLUMNS: [&str; 12] = [
+    "domain",
+    "status",
+    "confidence",
+    "sources",
+    "depth",
+    "suffix",
+    "addresses",
+    "cname",
+    "in_authorized_network",
+    "first_seen_at",
+    "last_seen_at",
+    "last_resolved_at",
+];
+
+/// Synchronous export of up to 50,000 matching assets (CSV or JSON lines).
+async fn export(
+    req: HttpRequest,
+    pool: web::Data<Pool>,
+    es: web::Data<ElasticsearchService>,
+    user: UserBaseI,
+    id: web::Path<Uuid>,
+    query: web::Query<ExportQuery>,
+) -> HttpResponse {
+    let viewer = Viewer::from_request(&req, &user);
+    let outcome: Result<(String, &'static str, bool)> = async {
+        let row = store::visible(&pool.get().await?, &viewer, *id).await?;
+        require_es(&es)?;
+        let filter = super::query::compile(&query.q).map_err(|error| Error {
+            status: StatusCode::BAD_REQUEST,
+            code: "invalid_query",
+            message: Some(error.0),
+        })?;
+        let json_lines = match query.format.as_str() {
+            "" | "csv" => false,
+            "json" => true,
+            _ => return Err(Error::bad("invalid_format")),
+        };
+        let mut writer = csv::Writer::from_writer(Vec::new());
+        if !json_lines {
+            writer.write_record(EXPORT_COLUMNS).map_err(|_| Error::unavailable())?;
+        }
+        let mut lines = String::new();
+        let mut after: Option<Value> = None;
+        let mut written = 0;
+        let mut truncated = false;
+        loop {
+            let mut body = json!({
+                "size": 1000, "track_total_hits": false,
+                "query": {"bool": {"filter": [{"term": {"scope_id": *id}}, filter.clone()]}},
+                "sort": [{"domain": "asc"}], "_source": EXPORT_COLUMNS
+            });
+            if let Some(after) = after.take() {
+                body["search_after"] = after;
+            }
+            let result = es.domain_asset_search(&body).await.map_err(es_error)?;
+            let hits: Vec<Value> = result
+                .pointer("/hits/hits")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            let full = hits.len() == 1000;
+            after = hits.last().and_then(|hit| hit.get("sort").cloned());
+            for hit in hits {
+                if written >= EXPORT_LIMIT {
+                    truncated = true;
+                    break;
+                }
+                written += 1;
+                let source = &hit["_source"];
+                if json_lines {
+                    lines.push_str(&source.to_string());
+                    lines.push('\n');
+                } else {
+                    let cell = |key: &str| match &source[key] {
+                        Value::Null => String::new(),
+                        Value::Array(items) => items.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(";"),
+                        Value::String(text) => text.clone(),
+                        other => other.to_string(),
+                    };
+                    writer
+                        .write_record(EXPORT_COLUMNS.iter().map(|key| cell(key)))
+                        .map_err(|_| Error::unavailable())?;
+                }
+            }
+            if truncated || !full {
+                break;
+            }
+        }
+        let body = if json_lines {
+            lines
+        } else {
+            String::from_utf8(writer.into_inner().map_err(|_| Error::unavailable())?)
+                .map_err(|_| Error::unavailable())?
+        };
+        let mut event = crate::audit::AuditEvent::user("data", "domain_scope.export", "success", &user)
+            .resource("domain_scope", id.to_string());
+        event.metadata = json!({"rows": written, "truncated": truncated, "format": if json_lines { "json" } else { "csv" },
+                                "scope_owner": row.get::<_, i32>("owner_id")});
+        crate::audit::write_standalone(&pool, &AuditContext::from_request(&req), &event).await;
+        Ok((body, if json_lines { "application/x-ndjson" } else { "text/csv; charset=utf-8" }, truncated))
+    }
+    .await;
+    match outcome {
+        Ok((body, content_type, truncated)) => HttpResponse::Ok()
+            .content_type(content_type)
+            .insert_header((
+                "Content-Disposition",
+                format!(
+                    "attachment; filename=\"domain-assets-{id}.{}\"",
+                    if content_type.starts_with("text/csv") {
+                        "csv"
+                    } else {
+                        "ndjson"
+                    }
+                ),
+            ))
+            .insert_header(("X-Export-Truncated", truncated.to_string()))
+            .body(body),
+        Err(error) => respond::<Value>(Err(error)),
+    }
+}
+
 #[derive(Deserialize)]
 struct UploadQuery {
     name: String,
@@ -756,6 +971,8 @@ pub fn configure(cfg: &mut web::ServiceConfig) {
             "/api/discovery-wordlists/{id}",
             web::delete().to(delete_wordlist),
         )
+        .route("/api/domain-scopes/{id}/diff", web::get().to(diff))
+        .route("/api/domain-scopes/{id}/export", web::get().to(export))
         .route(
             "/api/domain-scopes/{id}/related-roots",
             web::get().to(related_roots),
@@ -768,4 +985,29 @@ pub fn configure(cfg: &mut web::ServiceConfig) {
             "/api/domain-scopes/{id}/assets/{domain}",
             web::get().to(asset_detail),
         );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn since_accepts_relative_and_absolute_times_within_90_days() {
+        let now = chrono::Utc::now();
+        let near = |value: &str, hours: i64| {
+            let since = parse_since(Some(value)).unwrap();
+            (now - since - chrono::Duration::hours(hours))
+                .num_seconds()
+                .abs()
+                < 5
+        };
+        assert!(near("", 24) && near("12h", 12) && near("7d", 168) && near("2w", 336));
+        let stamp = (now - chrono::Duration::days(3)).to_rfc3339();
+        assert!(parse_since(Some(&stamp)).is_ok());
+        for bad in ["91d", "0x", "tomorrow", "-5h", "99999h"] {
+            assert!(parse_since(Some(bad)).is_err(), "{bad}");
+        }
+        let future = (now + chrono::Duration::hours(2)).to_rfc3339();
+        assert!(parse_since(Some(&future)).is_err());
+    }
 }

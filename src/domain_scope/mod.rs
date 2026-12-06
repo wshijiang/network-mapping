@@ -1,5 +1,6 @@
 //! Domain discovery v2: scopes (PG control plane) + domain assets (ES,
 //! authoritative). See workspace `DOMAIN_DISCOVERY_PLAN.md`.
+pub mod cli;
 pub mod config;
 pub(crate) mod enumeration;
 pub(crate) mod feedback;

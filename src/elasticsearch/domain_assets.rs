@@ -24,7 +24,7 @@ const UPSERT_SCRIPT: &str = r#"
         s.suffix = params.suffix; s.status = params.status; s.sources = new ArrayList();
         s.first_seen_at = params.now; s.depth = params.depth; s.unresolved_streak = 0;
         s.addresses = new ArrayList(); s.in_authorized_network = false;
-        s.next_resolve_at = params.now;
+        s.next_resolve_at = params.now; s.status_changed_at = params.now;
     }
     if (!s.sources.contains(params.source)) { s.sources.add(params.source); }
     if (params.depth < s.depth) { s.depth = params.depth; }
@@ -37,6 +37,7 @@ const RESOLVE_SCRIPT: &str = r#"
     if (s.domain == null) { ctx.op = 'noop'; return; }
     s.dns_pending_until = null;
     s.next_resolve_at = params.next_resolve_at;
+    def before = s.status;
     if (params.completed) {
         s.last_checked_at = params.now;
         if (params.resolved) {
@@ -51,6 +52,7 @@ const RESOLVE_SCRIPT: &str = r#"
             if (s.unresolved_streak >= 3 && s.status != 'excluded') { s.status = 'unresolved'; }
         }
     }
+    if (s.status != before) { s.status_changed_at = params.now; }
     s.updated_at = params.now;
 "#;
 
@@ -83,7 +85,7 @@ fn mapping() -> Value {
             "dns_task_id": {"type": "keyword"}, "port_task_id": {"type": "keyword"},
             "next_resolve_at": {"type": "date"}, "dns_pending_until": {"type": "date"},
             "next_scan_at": {"type": "date"}, "port_pending_until": {"type": "date"},
-            "updated_at": {"type": "date"}
+            "updated_at": {"type": "date"}, "status_changed_at": {"type": "date"}
         }
     })
 }
@@ -386,6 +388,25 @@ impl ElasticsearchService {
             .collect())
     }
 
+    /// Marks assets nobody has seen for `days` and that never resolved (or
+    /// stopped resolving) as `stale` (plan §6.4). Asynchronous by-query update.
+    pub(crate) async fn mark_stale_assets(&self, scope: Uuid, days: u16) -> Result<(), String> {
+        self.domain_asset_by_query(
+            "_update_by_query",
+            &json!({
+                "query": {"bool": {
+                    "filter": [{"term": {"scope_id": scope}},
+                               {"range": {"last_seen_at": {"lt": format!("now-{days}d")}}}],
+                    "must_not": [{"terms": {"status": ["resolved", "excluded", "stale"]}}]
+                }},
+                "script": {"lang": "painless",
+                           "source": "ctx._source.status = 'stale'; ctx._source.status_changed_at = params.now; ctx._source.updated_at = params.now;",
+                           "params": {"now": Utc::now()}}
+            }),
+        )
+        .await
+    }
+
     /// Removes the (isolated, test-only) asset index.
     #[cfg(test)]
     pub(crate) async fn drop_test_domain_asset_index(&self) {
@@ -496,7 +517,7 @@ impl ElasticsearchService {
             "query": {"bool": {"filter": [{"term": {"scope_id": scope}}],
                 "should": matches.clone(), "minimum_should_match": 1,
                 "must_not": [{"term": {"status": "excluded"}}]}},
-            "script": {"lang": "painless", "source": "ctx._source.status = 'excluded'; ctx._source.updated_at = params.now;",
+            "script": {"lang": "painless", "source": "ctx._source.status = 'excluded'; ctx._source.status_changed_at = params.now; ctx._source.updated_at = params.now;",
                        "params": {"now": Utc::now()}}
         }))
         .await?;
@@ -504,7 +525,7 @@ impl ElasticsearchService {
             "query": {"bool": {"filter": [{"term": {"scope_id": scope}}, {"term": {"status": "excluded"}}],
                 "must_not": matches}},
             "script": {"lang": "painless",
-                       "source": "ctx._source.status = 'candidate'; ctx._source.next_resolve_at = params.now; ctx._source.updated_at = params.now;",
+                       "source": "ctx._source.status = 'candidate'; ctx._source.status_changed_at = params.now; ctx._source.next_resolve_at = params.now; ctx._source.updated_at = params.now;",
                        "params": {"now": Utc::now()}}
         }))
         .await
@@ -519,9 +540,9 @@ impl ElasticsearchService {
         excluded: bool,
     ) -> Result<(), String> {
         let source = if excluded {
-            "ctx._source.status = 'excluded';"
+            "ctx._source.status = 'excluded'; ctx._source.status_changed_at = params.now;"
         } else {
-            "ctx._source.status = 'candidate'; ctx._source.next_resolve_at = params.now;"
+            "ctx._source.status = 'candidate'; ctx._source.status_changed_at = params.now; ctx._source.next_resolve_at = params.now;"
         };
         let mut must_not = vec![];
         if excluded {
@@ -1304,6 +1325,96 @@ mod tests {
                 )
                 .await;
         }
+        if let Err(panic) = result {
+            std::panic::resume_unwind(panic);
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires STORAGE_TEST_CONFIG_PATH and creates isolated local ES resources"]
+    async fn live_status_changes_are_timestamped_and_stale_assets_are_marked() {
+        use crate::domain_scope::{AssetUpsert, DnsResolution};
+        let config_path = std::env::var("STORAGE_TEST_CONFIG_PATH").expect("test config path");
+        let mut config = crate::config::Config::from_file(config_path).elasticsearch;
+        config.dns_record_index = format!("nm-test-dns-records-{}", Uuid::new_v4().simple());
+        let service = ElasticsearchService::new(config).unwrap();
+        let asset_index = service.domain_asset_index();
+        let scope = Uuid::now_v7();
+        let outcome = async {
+            let assets: Vec<AssetUpsert> = ["a.example.com", "b.example.com"]
+                .iter()
+                .map(|domain| AssetUpsert {
+                    domain: (*domain).into(),
+                    suffix: "example.com".into(),
+                    source: "seed".into(),
+                    depth: 0,
+                    excluded: false,
+                })
+                .collect();
+            service
+                .upsert_domain_assets(scope, 1, &assets)
+                .await
+                .unwrap();
+            let created = status_of(&service, scope, "a.example.com").await;
+            assert!(created["status_changed_at"].is_string());
+            let before = created["status_changed_at"].as_str().unwrap().to_owned();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let resolution = DnsResolution {
+                domain: "a.example.com".into(),
+                addresses: vec!["203.0.113.5".parse().unwrap()],
+                cname: None,
+                authorized: false,
+            };
+            let next = Utc::now() + chrono::Duration::hours(1);
+            service
+                .reconcile_domain_resolutions(scope, &[resolution], true, next)
+                .await
+                .unwrap();
+            let resolved = status_of(&service, scope, "a.example.com").await;
+            assert_eq!(resolved["status"], "resolved");
+            assert_ne!(
+                resolved["status_changed_at"].as_str().unwrap(),
+                before,
+                "transition is timestamped"
+            );
+            // A second resolution with the same outcome is not a change.
+            let stamp = resolved["status_changed_at"].clone();
+            let again = DnsResolution {
+                domain: "a.example.com".into(),
+                addresses: vec!["203.0.113.5".parse().unwrap()],
+                cname: None,
+                authorized: false,
+            };
+            service
+                .reconcile_domain_resolutions(scope, &[again], true, next)
+                .await
+                .unwrap();
+            assert_eq!(
+                status_of(&service, scope, "a.example.com").await["status_changed_at"],
+                stamp
+            );
+
+            // Unseen, unresolved assets go stale; resolved ones never do.
+            service.mark_stale_assets(scope, 0).await.unwrap();
+            eventually(|| async {
+                status_of(&service, scope, "b.example.com").await["status"] == "stale"
+            })
+            .await;
+            assert_eq!(
+                status_of(&service, scope, "a.example.com").await["status"],
+                "resolved"
+            );
+        };
+        let result =
+            futures_util::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(outcome)).await;
+        let _ = service
+            .send_json_request(
+                ElasticsearchOperation::IndexAdmin,
+                Method::DELETE,
+                &format!("/{asset_index}"),
+                |r| r,
+            )
+            .await;
         if let Err(panic) = result {
             std::panic::resume_unwind(panic);
         }

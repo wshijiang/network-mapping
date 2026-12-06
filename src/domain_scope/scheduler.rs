@@ -66,6 +66,7 @@ async fn tick(pool: &Pool, es: &ElasticsearchService, paused: bool) -> Result<()
         sync_seeds(pool, es).await?;
         reconcile(pool, es).await?;
         admit_related_roots(pool, es).await?;
+        mark_stale(pool, es).await?;
         if !paused {
             schedule_jobs(pool).await?;
             refill_dns(pool, es).await?;
@@ -101,6 +102,28 @@ async fn active_scopes(
         .iter()
         .filter_map(|row| Scope::from_row(row).ok())
         .collect())
+}
+
+/// Last stale sweep (unix seconds); sweeps run at most every 30 minutes.
+static LAST_STALE_SWEEP: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+
+/// Lifecycle sweep: assets unseen for `budget.stale_days` become `stale`.
+async fn mark_stale(pool: &Pool, es: &ElasticsearchService) -> Result<(), Error> {
+    use std::sync::atomic::Ordering;
+    let now = Utc::now().timestamp();
+    let last = LAST_STALE_SWEEP.load(Ordering::Relaxed);
+    if now - last < 1_800
+        || LAST_STALE_SWEEP
+            .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+            .is_err()
+    {
+        return Ok(());
+    }
+    for scope in active_scopes(&pool.get().await?, None).await? {
+        es.mark_stale_assets(scope.id, scope.config.budget.stale_days)
+            .await?;
+    }
+    Ok(())
 }
 
 /// Admits pending related roots of active scopes (cheap SQL; ES only on admission).

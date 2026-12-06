@@ -374,6 +374,8 @@ pub const WEB_OPERATIONS: &[(&str, &str)] = &[
         "重新解析域名资产",
     ),
     ("GET /api/domain-assets/search", "检索域名资产"),
+    ("GET /api/domain-scopes/{id}/diff", "读取域名发现资产变化"),
+    ("GET /api/domain-scopes/{id}/export", "导出域名发现资产"),
     ("GET /api/discovery-wordlists", "读取域名发现字典"),
     ("POST /api/discovery-wordlists", "上传域名发现字典"),
     ("DELETE /api/discovery-wordlists/{id}", "删除域名发现字典"),

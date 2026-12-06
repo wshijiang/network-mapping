@@ -131,6 +131,8 @@ pub struct Budget {
     pub retry_seconds: u32,
     pub dns_batch_size: u16,
     pub port_batch_size: u16,
+    /// Days without any sighting before an unresolved asset becomes `stale`.
+    pub stale_days: u16,
 }
 
 impl Default for Budget {
@@ -142,6 +144,7 @@ impl Default for Budget {
             retry_seconds: 900,
             dns_batch_size: 250,
             port_batch_size: 500,
+            stale_days: 30,
         }
     }
 }
@@ -299,6 +302,7 @@ impl ScopeConfig {
             || !in_range(budget.retry_seconds, 30, 86_400)
             || !in_range(budget.dns_batch_size, 1, 1_000)
             || !in_range(budget.port_batch_size, 1, 500)
+            || !in_range(budget.stale_days, 1, 3650)
         {
             return Err("预算参数超出范围：深度 0～5，DNS 复查 300～2592000 秒，端口复扫 300～31536000 秒，重试 30～86400 秒，DNS 批量 1～1000，端口批量 1～500".into());
         }
