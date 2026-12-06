@@ -8,9 +8,18 @@
 
 ### 模型
 
-- **范围（PostgreSQL `domain_scope`）**：名称、所有者、启用状态、修订号与校验后的 `config`（JSONB）：`mode`（`paused` / `discover` / `resolve` / `scan`）、`domains`（根域种子）、`networks`（网段种子）、派生的 `suffixes`、`included_roots`、`network_domains`、`excluded_domains`、`authorized_cidrs`、`excluded_cidrs`、`resolver_id`、`ports`、`modules`（`ct_crtsh`、`local_inventory` 的开关与周期）、`root_inclusion`（默认 `auto`，可选 `auto_passive` / `manual`）、`max_auto_roots_per_day`（默认 1000，范围 1～100000）与 `budget`（深度、复查/复扫/重试周期、批量）。
+- **范围（PostgreSQL `domain_scope`）**：名称、所有者、启用状态、修订号与校验后的 `config`（JSONB）：`mode`（`paused` / `discover` / `resolve` / `scan`）、`domains`（根域种子）、`networks`（网段种子）、派生的 `suffixes`、`included_roots`、`network_domains`、`excluded_domains`、`authorized_cidrs`、`excluded_cidrs`、`resolver_id`、`ports`、`modules`（`ct_crtsh`、`local_inventory`、`dns_graph`、`tls_san` 的开关与周期）、`root_inclusion`（默认 `auto`，可选 `auto_passive` / `manual`）、`max_auto_roots_per_day`（默认 1000，范围 1～100000）与 `budget`（深度、复查/复扫/重试周期、批量）。
 - **域名资产（Elasticsearch `<dns_record_index>-domain-asset-v1`，权威存储）**：文档 ID 为 `{scope_id}:{domain}`；字段含状态（`candidate` / `resolved` / `unresolved` / `excluded` 等）、来源集合、置信度、深度、首次/最近发现、最近解析、解析地址、CNAME、是否在授权网段、调度时间点。写入使用 `_bulk` 脚本化 upsert，在 ES 内合并来源、保留最早首次发现并重算置信度；不设总量上限。PostgreSQL 不保存逐域名数据。
 - **运行**：模块运行复用 `domain_discovery_job`（新增 `scope_id`、`scope_revision`、`module`、`run_trigger`），沿用租约、重试与证据快照。扫描任务通过 `domain_scope_task` 记录，完成后回写资产。
+
+### 被动回流与关联根域
+
+- **`dns_graph`**：读取范围内已有资产（深度 < `budget.max_depth`、非排除）在本地 DNS 记录中的引用：CNAME/NS/MX/SRV 目标、SOA 主名称服务器、HTTPS/SVCB 目标、SPF `include:` / `redirect=`。目标在范围内 → 新资产（深度 = 来源深度 + 1，来源 `dns_graph`）；在范围外 → 取其可注册域（公共后缀表，私有后缀即共享托管不计）作为关联根域。
+- **`tls_san`**：读取授权网段与网段种子内当前端点的证书名称（`tls_names`），范围内名称入库为资产（深度 1，来源 `tls_san`），范围外名称的可注册域为强关系关联根域。
+- **关系强度**：强 = 同证书 SAN 位于范围网段内；CNAME/NS/MX/SRV/SOA 目标本身解析到范围网段；根域下已有名称解析到范围网段。弱 = 仅 SPF/HTTPS 引用或目标未落在范围网段。
+- **纳入策略**（`root_inclusion`）：`auto`（默认）自动纳入强关系根域；`auto_passive` 同样纳入但标记 `passive_only`（主动模块不对其运行）；`manual` 全部等待人工。自动纳入还需：根域不在内置/全局共享基础设施表（CDN、云厂商、邮件/DNS 托管、PKI 等；运行时命名空间 `domain_discovery` 的 `shared_infrastructure` 可追加）、不在范围排除与全局 DNS 排除中、深度不超过 `max_depth`、24 小时内自动纳入数不超过 `max_auto_roots_per_day`（超出者标记 `daily_quota` 并保持待处理）。
+- 自动/人工纳入只扩大发现与解析边界，**不提升修订号**（在途任务仍然有效），端口扫描仍要求 IP 落在范围授权网段。撤销会把根域移出 `included_roots`、提升修订号（作废在途作业与任务）并把该后缀下资产置为 `excluded`；再次纳入时恢复。
+- `GET /api/domain-scopes/{id}/related-roots?status=`、`POST /api/domain-scopes/{id}/related-roots/{root}`（`{"action":"include"|"ignore"|"revoke"}`，审计 `domain_related_root.*`）。表单保存（PUT）不会改动已纳入的关联根域。
 
 ### 调度
 

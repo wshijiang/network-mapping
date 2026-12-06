@@ -374,4 +374,12 @@ pub const WEB_OPERATIONS: &[(&str, &str)] = &[
         "重新解析域名资产",
     ),
     ("GET /api/domain-assets/search", "检索域名资产"),
+    (
+        "GET /api/domain-scopes/{id}/related-roots",
+        "读取域名发现关联根域",
+    ),
+    (
+        "POST /api/domain-scopes/{id}/related-roots/{root}",
+        "处理域名发现关联根域",
+    ),
 ];

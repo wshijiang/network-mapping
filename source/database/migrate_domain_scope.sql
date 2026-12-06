@@ -178,3 +178,36 @@ BEGIN
     END LOOP;
 END;
 $$;
+
+-- P1: roots found outside a scope. `auto_included`/`included` roots are also
+-- present in domain_scope.config.included_roots (which feeds the SQL guards).
+CREATE TABLE IF NOT EXISTS domain_related_root (
+    scope_id UUID NOT NULL REFERENCES domain_scope(id) ON DELETE CASCADE,
+    root TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending'
+        CHECK (status IN ('pending', 'auto_included', 'included', 'ignored', 'revoked')),
+    strong BOOLEAN NOT NULL DEFAULT FALSE,
+    depth SMALLINT NOT NULL DEFAULT 1,
+    passive_only BOOLEAN NOT NULL DEFAULT FALSE,
+    reasons JSONB NOT NULL DEFAULT '[]',
+    pending_reason TEXT,
+    decided_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+    decided_at TIMESTAMPTZ,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (scope_id, root)
+);
+CREATE INDEX IF NOT EXISTS domain_related_root_pending_idx
+    ON domain_related_root (scope_id, strong DESC, updated_at) WHERE status = 'pending';
+CREATE INDEX IF NOT EXISTS domain_related_root_auto_idx
+    ON domain_related_root (scope_id, decided_at) WHERE status = 'auto_included';
+
+DO $$
+DECLARE trigger_name TEXT := 'resource_changed_domain_related_roots';
+BEGIN
+    EXECUTE format('DROP TRIGGER IF EXISTS %I ON domain_related_root', trigger_name);
+    EXECUTE format('CREATE TRIGGER %I AFTER INSERT OR UPDATE OR DELETE ON domain_related_root
+        FOR EACH ROW EXECUTE FUNCTION notify_resource_change(%L,%L,%L)',
+        trigger_name, 'domain_scopes', 'scope_id', '');
+END;
+$$;

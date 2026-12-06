@@ -202,14 +202,12 @@ pub(super) async fn update(
     if config.mode.resolves() {
         ensure_scan_authorized(&tx, owner).await?;
     }
-    // Related roots are system-managed state; keep ones the client did not resend
-    // only when it never saw them (editing an outdated form is a conflict above).
+    // Admitted related roots are system-managed (see `related`); a form edit
+    // never adds or removes them, so concurrent auto-inclusion is not lost.
     let previous: ScopeConfig =
         serde_json::from_value(current.get("config")).map_err(|_| Error::unavailable())?;
-    if config.included_roots.is_empty() && !previous.included_roots.is_empty() {
-        config.included_roots = previous.included_roots;
-        config = config.normalize().map_err(Error::invalid)?;
-    }
+    config.included_roots = previous.included_roots;
+    let config = config.normalize().map_err(Error::invalid)?;
     tx.execute(
         "UPDATE domain_scope SET name=$2, enabled=$3, config=$4, revision=revision+1, updated_at=NOW() WHERE id=$1",
         &[&id, &name, &enabled, &json!(config)],
@@ -318,6 +316,9 @@ pub(super) async fn run_now(
     let mut queued = Vec::new();
     for module in modules {
         for seed in super::modules::seeds(&scope.config, module) {
+            if !super::modules::applicable(&scope.config, module, &seed) {
+                continue;
+            }
             if let Some(job) =
                 super::scheduler::queue_job(&tx, &scope, module, &seed, "manual").await?
             {

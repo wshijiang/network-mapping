@@ -500,6 +500,84 @@ async fn resolve(
     )
 }
 
+#[derive(Deserialize)]
+struct RelatedQuery {
+    status: Option<String>,
+}
+
+async fn related_roots(
+    req: HttpRequest,
+    pool: web::Data<Pool>,
+    user: UserBaseI,
+    id: web::Path<Uuid>,
+    query: web::Query<RelatedQuery>,
+) -> HttpResponse {
+    let viewer = Viewer::from_request(&req, &user);
+    respond(
+        async {
+            let client = pool.get().await?;
+            let row = store::visible(&client, &viewer, *id).await?;
+            let scope = store::Scope::from_row(&row)?;
+            let status = query.status.as_deref().filter(|status| {
+                matches!(
+                    *status,
+                    "pending" | "auto_included" | "included" | "ignored" | "revoked"
+                )
+            });
+            let mut data =
+                super::related::list(&client, *id, status, scope.config.root_inclusion).await?;
+            data["policy"] = json!({
+                "root_inclusion": scope.config.root_inclusion,
+                "max_auto_roots_per_day": scope.config.max_auto_roots_per_day,
+                "max_depth": scope.config.budget.max_depth,
+            });
+            Ok(data)
+        }
+        .await,
+    )
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RelatedAction {
+    action: super::related::Action,
+}
+
+async fn related_root_action(
+    req: HttpRequest,
+    pool: web::Data<Pool>,
+    es: web::Data<ElasticsearchService>,
+    user: UserBaseI,
+    path: web::Path<(Uuid, String)>,
+    input: web::Json<RelatedAction>,
+) -> HttpResponse {
+    let viewer = Viewer::from_request(&req, &user);
+    let (id, root) = path.into_inner();
+    let action = input.into_inner().action;
+    respond(
+        async {
+            let scope = manageable(&pool, &viewer, id).await?;
+            require_es(&es)?;
+            let root = crate::dns::canonical_scan_domain(&root)
+                .map_err(|_| Error::bad("invalid_domain"))?;
+            let mut client = pool.get().await?;
+            super::related::decide_manually(&mut client, &es, id, &root, action, viewer.user_id)
+                .await?;
+            let mut event = crate::audit::AuditEvent::user(
+                "configuration",
+                action.audit_name(),
+                "success",
+                &user,
+            )
+            .resource("domain_scope", scope.id.to_string());
+            event.metadata = json!({"root": root});
+            crate::audit::write_standalone(&pool, &AuditContext::from_request(&req), &event).await;
+            Ok(json!({"root": root, "action": action.audit_name()}))
+        }
+        .await,
+    )
+}
+
 pub fn configure(cfg: &mut web::ServiceConfig) {
     cfg.route("/api/domain-scopes", web::get().to(list))
         .route("/api/domain-scopes", web::post().to(create))
@@ -517,6 +595,14 @@ pub fn configure(cfg: &mut web::ServiceConfig) {
         .route(
             "/api/domain-scopes/{id}/assets/resolve",
             web::post().to(resolve),
+        )
+        .route(
+            "/api/domain-scopes/{id}/related-roots",
+            web::get().to(related_roots),
+        )
+        .route(
+            "/api/domain-scopes/{id}/related-roots/{root}",
+            web::post().to(related_root_action),
         )
         .route(
             "/api/domain-scopes/{id}/assets/{domain}",

@@ -1,9 +1,11 @@
 //! Domain discovery v2: scopes (PG control plane) + domain assets (ES,
 //! authoritative). See workspace `DOMAIN_DISCOVERY_PLAN.md`.
 pub mod config;
+pub(crate) mod feedback;
 pub(crate) mod legacy;
 pub(crate) mod modules;
 pub(crate) mod query;
+pub(crate) mod related;
 mod routes;
 pub(crate) mod scheduler;
 mod store;
@@ -18,7 +20,17 @@ pub use routes::configure;
 
 pub const MODULE_CT_CRTSH: &str = "ct_crtsh";
 pub const MODULE_LOCAL_INVENTORY: &str = "local_inventory";
-pub const MODULES: [&str; 2] = [MODULE_CT_CRTSH, MODULE_LOCAL_INVENTORY];
+pub const MODULE_DNS_GRAPH: &str = "dns_graph";
+pub const MODULE_TLS_SAN: &str = "tls_san";
+pub const MODULES: [&str; 4] = [
+    MODULE_CT_CRTSH,
+    MODULE_LOCAL_INVENTORY,
+    MODULE_DNS_GRAPH,
+    MODULE_TLS_SAN,
+];
+/// Server-side modules that read local data instead of fetching a CT snapshot.
+pub const FEEDBACK_MODULES: [&str; 2] = [MODULE_DNS_GRAPH, MODULE_TLS_SAN];
+pub const SOURCE_RELATED_ROOT: &str = "related_root";
 pub const SOURCE_SEED: &str = "seed";
 pub const SOURCE_MANUAL: &str = "manual";
 pub const TASK_STRATEGY: &str = "domain_scope";
@@ -27,7 +39,7 @@ pub const TASK_STRATEGY: &str = "domain_scope";
 pub fn source_weights() -> Value {
     json!({
         SOURCE_SEED: 50, SOURCE_MANUAL: 40, MODULE_CT_CRTSH: 40, MODULE_LOCAL_INVENTORY: 30,
-        "federation": 40, "dns_graph": 30, "tls_san": 30, "web_harvest": 30,
+        "federation": 40, "dns_graph": 30, "tls_san": 30, SOURCE_RELATED_ROOT: 30, "web_harvest": 30,
         "axfr": 60, "reverse_ptr": 30, "bruteforce": 0, "permutation": 0,
     })
 }
@@ -186,7 +198,10 @@ mod tests {
     #[test]
     fn every_module_has_a_weight() {
         let weights = source_weights();
-        for module in MODULES.iter().chain([&SOURCE_SEED, &SOURCE_MANUAL]) {
+        for module in MODULES
+            .iter()
+            .chain([&SOURCE_SEED, &SOURCE_MANUAL, &SOURCE_RELATED_ROOT])
+        {
             assert!(weights.get(*module).is_some(), "{module}");
         }
     }

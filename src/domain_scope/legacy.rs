@@ -51,6 +51,8 @@ pub(crate) fn convert(legacy: &AutomaticDomainConfig) -> Vec<(String, String, bo
                 modules: Modules {
                     ct_crtsh: schedule(rule.certificate_transparency),
                     local_inventory: schedule(false),
+                    dns_graph: schedule(false),
+                    tls_san: schedule(false),
                 },
                 ..Default::default()
             };
@@ -75,6 +77,8 @@ pub(crate) fn convert(legacy: &AutomaticDomainConfig) -> Vec<(String, String, bo
             modules: Modules {
                 ct_crtsh: schedule(false),
                 local_inventory: schedule(true),
+                dns_graph: schedule(false),
+                tls_san: schedule(false),
             },
             ..Default::default()
         };

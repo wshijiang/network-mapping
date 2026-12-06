@@ -78,6 +78,42 @@ pub(super) async fn process_one(
         },
         None => None,
     };
+    if let Some((scope_id, config, scope_owner)) = &scope
+        && let Some(module) = module
+            .as_deref()
+            .filter(|module| crate::domain_scope::FEEDBACK_MODULES.contains(module))
+    {
+        let shared = crate::domain_scope::related::global_shared_extra(pool).await;
+        match crate::domain_scope::feedback::run(
+            pool,
+            es,
+            module,
+            *scope_id,
+            *scope_owner,
+            config,
+            limits.discovery_names,
+            &shared,
+        )
+        .await
+        {
+            Ok(summary) => {
+                let state = if summary["truncated"] == true {
+                    "partial"
+                } else {
+                    "succeeded"
+                };
+                pool.get().await?.execute(
+                    "UPDATE domain_discovery_job SET status=$3,summary=$4,last_error=NULL,claim_token=NULL,lease_until=NULL,updated_at=NOW() WHERE id=$1 AND claim_token=$2 AND status='running' AND lease_until>NOW() AND domain_scope_job_active(scope_id, scope_revision)",
+                    &[&id, &token, &state, &summary],
+                ).await?;
+            }
+            Err(error) => {
+                tracing::warn!(event = "DomainFeedbackFailed", %error, module, "域名回流模块稍后重试");
+                retry(pool, id, token, "feedback_failed").await?;
+            }
+        }
+        return Ok(true);
+    }
     let scope_inventory = scope
         .as_ref()
         .filter(|_| module.as_deref() == Some(crate::domain_scope::MODULE_LOCAL_INVENTORY));

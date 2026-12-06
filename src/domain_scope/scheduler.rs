@@ -2,7 +2,7 @@
 //! port tasks, and reconciles finished tasks back into the ES asset index.
 //! Runs single-instance under a session advisory lock.
 use super::config::{Mode, ScopeConfig};
-use super::modules::{SCOPE_SEED, seeds};
+use super::modules::seeds;
 use super::store::Scope;
 use super::{AssetUpsert, DnsResolution, MODULES, SOURCE_SEED, TASK_STRATEGY};
 use crate::clock::get_unix_epoch_ms;
@@ -65,6 +65,7 @@ async fn tick(pool: &Pool, es: &ElasticsearchService, paused: bool) -> Result<()
         purge_deleted(pool, es).await?;
         sync_seeds(pool, es).await?;
         reconcile(pool, es).await?;
+        admit_related_roots(pool, es).await?;
         if !paused {
             schedule_jobs(pool).await?;
             refill_dns(pool, es).await?;
@@ -100,6 +101,29 @@ async fn active_scopes(
         .iter()
         .filter_map(|row| Scope::from_row(row).ok())
         .collect())
+}
+
+/// Admits pending related roots of active scopes (cheap SQL; ES only on admission).
+async fn admit_related_roots(pool: &Pool, es: &ElasticsearchService) -> Result<(), Error> {
+    let ids: Vec<Uuid> = pool
+        .get()
+        .await?
+        .query(
+            "SELECT DISTINCT r.scope_id FROM domain_related_root r JOIN domain_scope s ON s.id = r.scope_id
+             WHERE r.status='pending' AND r.strong AND s.enabled AND s.deleted_at IS NULL
+               AND s.config->>'root_inclusion' <> 'manual' LIMIT 20",
+            &[],
+        )
+        .await?
+        .iter()
+        .map(|row| row.get(0))
+        .collect();
+    for id in ids {
+        if let Err(error) = super::related::admit_pending(pool, es, id).await {
+            tracing::warn!(event = "RelatedRootAdmissionFailed", scope = %id, code = error.code);
+        }
+    }
+    Ok(())
 }
 
 /// Cancels jobs and scanner tasks that the current scope state no longer allows.
@@ -178,8 +202,12 @@ async fn sync_seeds(pool: &Pool, es: &ElasticsearchService) -> Result<(), Error>
         let assets = super::modules::drop_globally_excluded(pool, assets).await?;
         es.upsert_domain_assets(scope.id, scope.owner_id, &assets)
             .await?;
-        es.apply_domain_exclusions(scope.id, &scope.config.excluded_domains)
-            .await?;
+        es.apply_domain_exclusions(
+            scope.id,
+            &scope.config.excluded_domains,
+            &scope.config.suffixes,
+        )
+        .await?;
         client
             .execute(
                 "UPDATE domain_scope SET seeded_revision=$2 WHERE id=$1 AND seeded_revision < $2",
@@ -313,11 +341,7 @@ async fn schedule_jobs(pool: &Pool) -> Result<(), Error> {
                 continue;
             };
             for seed in seeds(&scope.config, module) {
-                if module == super::MODULE_LOCAL_INVENTORY
-                    && seed == SCOPE_SEED
-                    && scope.config.suffixes.is_empty()
-                    && scope.config.networks.is_empty()
-                {
+                if !super::modules::applicable(&scope.config, module, &seed) {
                     continue;
                 }
                 let previous = last.get(&(scope.id, module.to_owned(), seed.clone()));
@@ -791,7 +815,7 @@ async fn reconcile(pool: &Pool, es: &ElasticsearchService) -> Result<(), Error> 
     Ok(())
 }
 
-async fn system_audit(
+pub(crate) async fn system_audit(
     tx: &Transaction<'_>,
     action: &str,
     id: &str,
@@ -1030,7 +1054,7 @@ mod tests {
             assert!(enabled(dns).await && enabled(port).await);
             assert!(!enabled(bad_dns).await && !enabled(bad_port).await);
 
-            // Scheduling: one crt.sh job per suffix plus one inventory job, no duplicates.
+            // Scheduling: one crt.sh job per suffix plus one job per scope-wide module, no duplicates.
             schedule_jobs(&pool).await.unwrap();
             schedule_jobs(&pool).await.unwrap();
             let jobs: Vec<(String, String)> = client
@@ -1045,7 +1069,18 @@ mod tests {
                 vec![
                     ("ct_crtsh".to_owned(), "example.com".to_owned()),
                     ("ct_crtsh".to_owned(), "example.org".to_owned()),
-                    ("local_inventory".to_owned(), SCOPE_SEED.to_owned()),
+                    (
+                        "dns_graph".to_owned(),
+                        crate::domain_scope::modules::SCOPE_SEED.to_owned()
+                    ),
+                    (
+                        "local_inventory".to_owned(),
+                        crate::domain_scope::modules::SCOPE_SEED.to_owned()
+                    ),
+                    (
+                        "tls_san".to_owned(),
+                        crate::domain_scope::modules::SCOPE_SEED.to_owned()
+                    ),
                 ]
             );
 
@@ -1073,7 +1108,7 @@ mod tests {
                 .await
                 .unwrap()
                 .get(0);
-            assert_eq!(cancelled, 3);
+            assert_eq!(cancelled, 5);
             let statuses: Vec<String> = client
                 .query(
                     "SELECT task_status FROM scan_task WHERE id = ANY($1) ORDER BY id",

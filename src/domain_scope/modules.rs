@@ -2,7 +2,9 @@
 //! `ct_crtsh` reuses the crt.sh client unchanged; `local_inventory` reads the
 //! local DNS record index. Results become ES assets via [`store_names`].
 use super::config::{ScopeConfig, within};
-use super::{AssetUpsert, MODULE_CT_CRTSH, MODULE_LOCAL_INVENTORY};
+use super::{
+    AssetUpsert, MODULE_CT_CRTSH, MODULE_DNS_GRAPH, MODULE_LOCAL_INVENTORY, MODULE_TLS_SAN,
+};
 use crate::elasticsearch::ElasticsearchService;
 use deadpool_postgres::Pool;
 use serde_json::{Value, json};
@@ -18,8 +20,20 @@ const SUFFIX_CHUNK: usize = 64;
 pub fn seeds(config: &ScopeConfig, module: &str) -> Vec<String> {
     match module {
         MODULE_CT_CRTSH => config.suffixes.iter().cloned().collect(),
-        MODULE_LOCAL_INVENTORY => vec![SCOPE_SEED.to_owned()],
+        MODULE_LOCAL_INVENTORY | MODULE_DNS_GRAPH | MODULE_TLS_SAN => vec![SCOPE_SEED.to_owned()],
         _ => Vec::new(),
+    }
+}
+
+/// False when the module has nothing to work on for this scope/seed.
+pub fn applicable(config: &ScopeConfig, module: &str, seed: &str) -> bool {
+    match module {
+        MODULE_LOCAL_INVENTORY => {
+            seed != SCOPE_SEED || !(config.suffixes.is_empty() && config.networks.is_empty())
+        }
+        MODULE_TLS_SAN => !(config.authorized_cidrs.is_empty() && config.networks.is_empty()),
+        MODULE_DNS_GRAPH => config.budget.max_depth > 0,
+        _ => true,
     }
 }
 

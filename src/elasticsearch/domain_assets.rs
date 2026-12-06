@@ -386,6 +386,19 @@ impl ElasticsearchService {
             .collect())
     }
 
+    /// Removes the (isolated, test-only) asset index.
+    #[cfg(test)]
+    pub(crate) async fn drop_test_domain_asset_index(&self) {
+        let _ = self
+            .send_json_request(
+                ElasticsearchOperation::IndexAdmin,
+                Method::DELETE,
+                &format!("/{}", self.domain_asset_index()),
+                |r| r,
+            )
+            .await;
+    }
+
     pub(crate) async fn domain_asset_search(&self, body: &Value) -> Result<Value, String> {
         self.ensure_domain_asset_index().await?;
         let result = self
@@ -455,14 +468,16 @@ impl ElasticsearchService {
         .await
     }
 
-    /// Re-evaluates exclusion after a scope edit: matching names become
-    /// `excluded`, previously excluded names that are allowed again restart.
+    /// Re-evaluates exclusion after a scope edit: names matching an exclusion
+    /// or whose in-scope suffix was removed (revoked related root) become
+    /// `excluded`; excluded names that are allowed again restart resolution.
     pub(crate) async fn apply_domain_exclusions(
         &self,
         scope: Uuid,
         excluded: &BTreeSet<String>,
+        suffixes: &BTreeSet<String>,
     ) -> Result<(), String> {
-        let matches: Vec<Value> = excluded
+        let mut matches: Vec<Value> = excluded
             .iter()
             .flat_map(|name| {
                 [
@@ -471,16 +486,20 @@ impl ElasticsearchService {
                 ]
             })
             .collect();
-        if !matches.is_empty() {
-            self.domain_asset_by_query("_update_by_query", &json!({
-                "query": {"bool": {"filter": [{"term": {"scope_id": scope}}],
-                    "should": matches.clone(), "minimum_should_match": 1,
-                    "must_not": [{"term": {"status": "excluded"}}]}},
-                "script": {"lang": "painless", "source": "ctx._source.status = 'excluded'; ctx._source.updated_at = params.now;",
-                           "params": {"now": Utc::now()}}
-            }))
-            .await?;
-        }
+        // Network-matched names have an empty suffix and stay untouched.
+        let orphaned = json!({"bool": {
+            "filter": [{"exists": {"field": "suffix"}}],
+            "must_not": [{"term": {"suffix": ""}}, {"terms": {"suffix": suffixes}}]
+        }});
+        matches.push(orphaned);
+        self.domain_asset_by_query("_update_by_query", &json!({
+            "query": {"bool": {"filter": [{"term": {"scope_id": scope}}],
+                "should": matches.clone(), "minimum_should_match": 1,
+                "must_not": [{"term": {"status": "excluded"}}]}},
+            "script": {"lang": "painless", "source": "ctx._source.status = 'excluded'; ctx._source.updated_at = params.now;",
+                       "params": {"now": Utc::now()}}
+        }))
+        .await?;
         self.domain_asset_by_query("_update_by_query", &json!({
             "query": {"bool": {"filter": [{"term": {"scope_id": scope}}, {"term": {"status": "excluded"}}],
                 "must_not": matches}},
@@ -489,6 +508,233 @@ impl ElasticsearchService {
                        "params": {"now": Utc::now()}}
         }))
         .await
+    }
+
+    /// Excludes (`true`) or restores (`false`) every asset whose matching
+    /// suffix is exactly `root` — used when a related root is revoked/admitted.
+    pub(crate) async fn set_suffix_excluded(
+        &self,
+        scope: Uuid,
+        root: &str,
+        excluded: bool,
+    ) -> Result<(), String> {
+        let source = if excluded {
+            "ctx._source.status = 'excluded';"
+        } else {
+            "ctx._source.status = 'candidate'; ctx._source.next_resolve_at = params.now;"
+        };
+        let mut must_not = vec![];
+        if excluded {
+            must_not.push(json!({"term": {"status": "excluded"}}));
+        }
+        let mut filter = vec![
+            json!({"term": {"scope_id": scope}}),
+            json!({"term": {"suffix": root}}),
+        ];
+        if !excluded {
+            filter.push(json!({"term": {"status": "excluded"}}));
+        }
+        self.domain_asset_by_query(
+            "_update_by_query",
+            &json!({
+                "query": {"bool": {"filter": filter, "must_not": must_not}},
+                "script": {"lang": "painless",
+                           "source": format!("{source} ctx._source.updated_at = params.now;"),
+                           "params": {"now": Utc::now()}}
+            }),
+        )
+        .await
+    }
+
+    /// One page of scope assets that may feed back new names: not excluded and
+    /// shallower than `below_depth`. Keyset pagination by domain.
+    pub(crate) async fn feedback_origins(
+        &self,
+        scope: Uuid,
+        below_depth: u8,
+        after: Option<&str>,
+        size: usize,
+    ) -> Result<Vec<(String, u8)>, String> {
+        self.ensure_domain_asset_index().await?;
+        let mut body = json!({
+            "size": size, "_source": ["domain", "depth"], "track_total_hits": false,
+            "query": {"bool": {"filter": [
+                {"term": {"scope_id": scope}}, {"range": {"depth": {"lt": below_depth}}}
+            ], "must_not": [{"term": {"status": "excluded"}}]}},
+            "sort": [{"domain": "asc"}]
+        });
+        if let Some(after) = after {
+            body["search_after"] = json!([after]);
+        }
+        let result = self.domain_asset_search(&body).await?;
+        Ok(hits(&result)
+            .filter_map(|hit| {
+                Some((
+                    hit.pointer("/_source/domain")?.as_str()?.to_owned(),
+                    hit.pointer("/_source/depth")?.as_u64()? as u8,
+                ))
+            })
+            .collect())
+    }
+
+    /// Reference edges (`CNAME`/`NS`/`MX`/`SRV`/`SOA`/`TXT`/`HTTPS`/`SVCB`)
+    /// currently published by `domains`: (owner domain, type, target, value).
+    pub(crate) async fn current_reference_records(
+        &self,
+        domains: &[String],
+        view: &str,
+    ) -> Result<Vec<(String, String, Option<String>, String)>, String> {
+        if domains.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut edges = Vec::new();
+        let mut after: Option<Value> = None;
+        loop {
+            let mut body = json!({
+                "size": 2000, "track_total_hits": false,
+                "_source": ["domain", "record_type", "target_domain", "value"],
+                "query": {"bool": {"filter": [
+                    {"term": {"tenant_id": "default"}}, {"term": {"state": "active"}},
+                    {"term": {"dns_view_id": view}}, {"terms": {"domain": domains}},
+                    {"terms": {"record_type": ["CNAME", "NS", "MX", "SRV", "SOA", "TXT", "HTTPS", "SVCB"]}}
+                ]}},
+                "sort": [{"domain": "asc"}, {"record_type": "asc"}, {"value": "asc"}]
+            });
+            if let Some(after) = after.take() {
+                body["search_after"] = after;
+            }
+            let result = self
+                .send_json_request(
+                    ElasticsearchOperation::DomainFilter,
+                    Method::POST,
+                    &format!("/{}/_search", self.inner.config.dns_record_index),
+                    |request| request.json(&body),
+                )
+                .await?;
+            validate_scan_search_response(&result)?;
+            let page: Vec<&Value> = hits(&result).collect();
+            for hit in &page {
+                let source = &hit["_source"];
+                if let (Some(domain), Some(kind)) =
+                    (source["domain"].as_str(), source["record_type"].as_str())
+                {
+                    edges.push((
+                        domain.to_owned(),
+                        kind.to_owned(),
+                        source["target_domain"].as_str().map(str::to_owned),
+                        source["value"].as_str().unwrap_or_default().to_owned(),
+                    ));
+                }
+            }
+            after = page.last().and_then(|hit| hit.get("sort").cloned());
+            if page.len() < 2000 || edges.len() > 200_000 {
+                break;
+            }
+        }
+        Ok(edges)
+    }
+
+    /// A/AAAA addresses currently known for exact `names`.
+    pub(crate) async fn current_name_addresses(
+        &self,
+        names: &[String],
+        view: &str,
+    ) -> Result<BTreeMap<String, Vec<std::net::IpAddr>>, String> {
+        let mut found: BTreeMap<String, Vec<std::net::IpAddr>> = BTreeMap::new();
+        for chunk in names.chunks(1000) {
+            let result = self
+                .send_json_request(
+                    ElasticsearchOperation::DomainFilter,
+                    Method::POST,
+                    &format!("/{}/_search", self.inner.config.dns_record_index),
+                    |request| {
+                        request.json(&json!({
+                            "size": 10000, "track_total_hits": false, "_source": ["domain", "ip"],
+                            "query": {"bool": {"filter": [
+                                {"term": {"tenant_id": "default"}}, {"term": {"state": "active"}},
+                                {"term": {"dns_view_id": view}}, {"terms": {"domain": chunk}},
+                                {"terms": {"record_type": ["A", "AAAA"]}}
+                            ]}}
+                        }))
+                    },
+                )
+                .await?;
+            validate_scan_search_response(&result)?;
+            for hit in hits(&result) {
+                if let (Some(domain), Some(ip)) = (
+                    hit.pointer("/_source/domain").and_then(Value::as_str),
+                    hit.pointer("/_source/ip")
+                        .and_then(Value::as_str)
+                        .and_then(|ip| ip.parse().ok()),
+                ) {
+                    found.entry(domain.to_owned()).or_default().push(ip);
+                }
+            }
+        }
+        Ok(found)
+    }
+
+    /// Distinct certificate names (`tls_names`) of current endpoints inside
+    /// `networks` (CIDR strings), at most `limit`; true = truncated.
+    pub(crate) async fn certificate_names_in_networks(
+        &self,
+        networks: &[String],
+        limit: usize,
+    ) -> Result<(Vec<(String, String)>, bool), String> {
+        if networks.is_empty() {
+            return Ok((Vec::new(), false));
+        }
+        let network_filters: Vec<Value> = networks
+            .iter()
+            .map(|network| json!({"term": {"ip": network}}))
+            .collect();
+        let mut names: Vec<(String, String)> = Vec::new();
+        let mut after: Option<Value> = None;
+        loop {
+            let mut composite =
+                json!({"size": 1000, "sources": [{"name": {"terms": {"field": "tls_names"}}}]});
+            if let Some(after) = after.take() {
+                composite["after"] = after;
+            }
+            let result = self
+                .scan_query(
+                    ScanQueryIndex::CurrentEndpoints,
+                    &json!({
+                        "size": 0, "track_total_hits": false,
+                        "query": {"bool": {"filter": [
+                            {"term": {"scope_type": "global"}}, {"term": {"scope_id": 0}},
+                            {"bool": {"should": network_filters, "minimum_should_match": 1}}
+                        ]}},
+                        "aggs": {"names": {"composite": composite, "aggs": {
+                            "sample": {"top_hits": {"size": 1, "_source": ["ip"]}}
+                        }}}
+                    }),
+                )
+                .await?;
+            let buckets = result
+                .pointer("/aggregations/names/buckets")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            for bucket in &buckets {
+                if let Some(name) = bucket.pointer("/key/name").and_then(Value::as_str) {
+                    let sample = bucket
+                        .pointer("/sample/hits/hits/0/_source/ip")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    names.push((name.to_owned(), sample.to_owned()));
+                }
+            }
+            after = result.pointer("/aggregations/names/after_key").cloned();
+            if buckets.len() < 1000 || after.is_none() {
+                break;
+            }
+            if names.len() >= limit {
+                names.truncate(limit);
+                return Ok((names, true));
+            }
+        }
+        Ok((names, false))
     }
 
     /// Current A/AAAA/CNAME records for `domains` seen at or after `since_ms`.
@@ -821,7 +1067,11 @@ mod tests {
 
             // Exclusion edits run asynchronously: b becomes excluded, c is restored.
             service
-                .apply_domain_exclusions(scope, &["b.example.com".to_owned()].into())
+                .apply_domain_exclusions(
+                    scope,
+                    &["b.example.com".to_owned()].into(),
+                    &["example.com".to_owned()].into(),
+                )
                 .await
                 .unwrap();
             eventually(|| async {
@@ -838,6 +1088,135 @@ mod tests {
                 search_count(&service, scope, "").await == 0
             })
             .await;
+        };
+        let result =
+            futures_util::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(outcome)).await;
+        for index in [&asset_index, &record_index] {
+            let _ = service
+                .send_json_request(
+                    ElasticsearchOperation::IndexAdmin,
+                    Method::DELETE,
+                    &format!("/{index}"),
+                    |r| r,
+                )
+                .await;
+        }
+        if let Err(panic) = result {
+            std::panic::resume_unwind(panic);
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires STORAGE_TEST_CONFIG_PATH and creates isolated local ES resources"]
+    async fn live_dns_graph_follows_references_into_assets_and_roots() {
+        use crate::domain_scope::{AssetUpsert, feedback};
+        let config_path = std::env::var("STORAGE_TEST_CONFIG_PATH").expect("test config path");
+        let mut config = crate::config::Config::from_file(config_path).elasticsearch;
+        config.dns_record_index = format!("nm-test-dns-records-{}", Uuid::new_v4().simple());
+        let record_index = config.dns_record_index.clone();
+        let service = ElasticsearchService::new(config).unwrap();
+        let asset_index = service.domain_asset_index();
+        let scope = Uuid::now_v7();
+        let outcome = async {
+            service
+                .ensure_named_index(&record_index, &dns_record_index_definition(0))
+                .await
+                .unwrap();
+            let assets: Vec<AssetUpsert> = [("www.example.com", 0), ("deep.example.com", 2)]
+                .iter()
+                .map(|(domain, depth)| AssetUpsert {
+                    domain: (*domain).into(),
+                    suffix: "example.com".into(),
+                    source: "seed".into(),
+                    depth: *depth,
+                    excluded: false,
+                })
+                .collect();
+            service
+                .upsert_domain_assets(scope, 1, &assets)
+                .await
+                .unwrap();
+            let now_ms = Utc::now().timestamp_millis();
+            let records = [
+                (
+                    "www.example.com",
+                    "CNAME",
+                    Some("origin.example.com"),
+                    "origin.example.com",
+                ),
+                (
+                    "www.example.com",
+                    "MX",
+                    Some("mx.partner.net"),
+                    "mx.partner.net",
+                ),
+                (
+                    "www.example.com",
+                    "TXT",
+                    None,
+                    "v=spf1 include:spf.vendor.org -all",
+                ),
+                (
+                    "deep.example.com",
+                    "CNAME",
+                    Some("never.example.com"),
+                    "never.example.com",
+                ),
+                ("mx.partner.net", "A", None, "203.0.113.7"),
+            ];
+            for (i, (domain, kind, target, value)) in records.iter().enumerate() {
+                let mut doc = json!({"tenant_id": "default", "dns_view_id": "system", "domain": domain,
+                    "record_type": kind, "value": value, "state": "active", "last_seen_ms": now_ms});
+                if let Some(target) = target {
+                    doc["target_domain"] = json!(target);
+                }
+                if *kind == "A" {
+                    doc["ip"] = json!(value);
+                }
+                service
+                    .send_json_request(
+                        ElasticsearchOperation::BulkWrite,
+                        Method::PUT,
+                        &format!("/{record_index}/_doc/{i}?refresh=true"),
+                        |r| r.json(&doc),
+                    )
+                    .await
+                    .unwrap();
+            }
+            let config = crate::domain_scope::ScopeConfig {
+                domains: ["example.com".into()].into(),
+                authorized_cidrs: vec!["203.0.113.0/24".parse().unwrap()],
+                ..Default::default()
+            }
+            .normalize()
+            .unwrap();
+            let output = feedback::dns_graph(&service, &config, scope, 1_000, &[])
+                .await
+                .unwrap();
+            // Only assets shallower than max_depth (2) feed the graph.
+            assert_eq!(output.scanned, 1);
+            let names: Vec<(&str, u8)> = output
+                .assets
+                .iter()
+                .map(|a| (a.domain.as_str(), a.depth))
+                .collect();
+            assert_eq!(names, vec![("origin.example.com", 1)]);
+            let strength: BTreeMap<&str, bool> = output
+                .relations
+                .iter()
+                .map(|r| (r.root.as_str(), r.strong))
+                .collect();
+            assert_eq!(
+                strength,
+                BTreeMap::from([("partner.net", true), ("vendor.org", false)])
+            );
+            let outcome = service
+                .upsert_domain_assets(scope, 1, &output.assets)
+                .await
+                .unwrap();
+            assert_eq!(outcome.created, vec!["origin.example.com"]);
+            let page = service.feedback_origins(scope, 2, None, 10).await.unwrap();
+            assert_eq!(page.len(), 2, "the new depth-1 asset joins the next round");
         };
         let result =
             futures_util::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(outcome)).await;

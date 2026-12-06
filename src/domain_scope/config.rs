@@ -59,6 +59,8 @@ impl Default for ModuleSchedule {
 pub struct Modules {
     pub ct_crtsh: ModuleSchedule,
     pub local_inventory: ModuleSchedule,
+    pub dns_graph: ModuleSchedule,
+    pub tls_san: ModuleSchedule,
 }
 
 impl Modules {
@@ -66,6 +68,8 @@ impl Modules {
         match module {
             super::MODULE_CT_CRTSH => Some(&self.ct_crtsh),
             super::MODULE_LOCAL_INVENTORY => Some(&self.local_inventory),
+            super::MODULE_DNS_GRAPH => Some(&self.dns_graph),
+            super::MODULE_TLS_SAN => Some(&self.tls_san),
             _ => None,
         }
     }
@@ -214,6 +218,8 @@ impl ScopeConfig {
         for (name, schedule) in [
             ("证书透明度", &self.modules.ct_crtsh),
             ("本地资产库", &self.modules.local_inventory),
+            ("DNS 关系图", &self.modules.dns_graph),
+            ("证书 SAN", &self.modules.tls_san),
         ] {
             if !in_range(schedule.interval_seconds, 300, 2_592_000) {
                 return Err(format!("{name}模块的运行周期须为 300～2592000 秒"));
