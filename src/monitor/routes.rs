@@ -362,4 +362,16 @@ pub const WEB_OPERATIONS: &[(&str, &str)] = &[
         "PUT /api/user/security/login-ip-allowlist",
         "更新个人登录白名单",
     ),
+    ("GET /api/domain-scopes", "读取域名发现范围"),
+    ("POST /api/domain-scopes", "创建域名发现范围"),
+    ("GET /api/domain-scopes/{id}", "读取域名发现范围详情"),
+    ("PUT /api/domain-scopes/{id}", "更新域名发现范围"),
+    ("DELETE /api/domain-scopes/{id}", "删除域名发现范围"),
+    ("POST /api/domain-scopes/{id}/runs", "立即运行域名发现"),
+    ("POST /api/domain-scopes/{id}/assets/import", "导入域名资产"),
+    (
+        "POST /api/domain-scopes/{id}/assets/resolve",
+        "重新解析域名资产",
+    ),
+    ("GET /api/domain-assets/search", "检索域名资产"),
 ];

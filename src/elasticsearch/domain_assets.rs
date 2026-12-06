@@ -1,0 +1,858 @@
+//! Authoritative domain asset storage (domain discovery v2). One document per
+//! `(scope_id, domain)`; lifecycle merges run as painless scripts inside ES so
+//! concurrent discovery runs and DNS reconciliation never lose sources.
+use super::*;
+use crate::domain_scope::{AssetUpsert, DnsResolution, source_weights};
+
+const ASSET_SCHEMA_VERSION: u32 = 1;
+const BULK_CHUNK: usize = 1_000;
+
+/// Recomputes confidence from sources and resolution state (plan §6.4).
+const CONFIDENCE: &str = r#"
+    int score = 0;
+    for (def src : s.sources) { def w = params.weights.get(src); if (w != null) { score += ((Number) w).intValue(); } }
+    if (s.sources.size() > 1) { score += 10 * (s.sources.size() - 1); }
+    if (s.status == 'resolved') { score += 50; }
+    s.confidence = score > 100 ? 100 : score;
+"#;
+
+const UPSERT_SCRIPT: &str = r#"
+    def s = ctx._source;
+    if (s.domain == null) {
+        s.tenant_id = 'default'; s.scope_id = params.scope_id; s.owner_id = params.owner_id;
+        s.domain = params.domain; s.domain_reversed = params.reversed; s.labels = params.labels;
+        s.suffix = params.suffix; s.status = params.status; s.sources = new ArrayList();
+        s.first_seen_at = params.now; s.depth = params.depth; s.unresolved_streak = 0;
+        s.addresses = new ArrayList(); s.in_authorized_network = false;
+        s.next_resolve_at = params.now;
+    }
+    if (!s.sources.contains(params.source)) { s.sources.add(params.source); }
+    if (params.depth < s.depth) { s.depth = params.depth; }
+    if (s.suffix == '' && params.suffix != '') { s.suffix = params.suffix; }
+    s.last_seen_at = params.now; s.updated_at = params.now;
+"#;
+
+const RESOLVE_SCRIPT: &str = r#"
+    def s = ctx._source;
+    if (s.domain == null) { ctx.op = 'noop'; return; }
+    s.dns_pending_until = null;
+    s.next_resolve_at = params.next_resolve_at;
+    if (params.completed) {
+        s.last_checked_at = params.now;
+        if (params.resolved) {
+            if (s.status != 'excluded') { s.status = 'resolved'; }
+            s.unresolved_streak = 0; s.last_resolved_at = params.now;
+            s.addresses = params.addresses; s.cname = params.cname;
+            s.in_authorized_network = params.authorized;
+            if (params.authorized && s.next_scan_at == null) { s.next_scan_at = params.now; }
+        } else {
+            s.unresolved_streak = s.unresolved_streak == null ? 1 : s.unresolved_streak + 1;
+            s.addresses = new ArrayList(); s.cname = null; s.in_authorized_network = false;
+            if (s.unresolved_streak >= 3 && s.status != 'excluded') { s.status = 'unresolved'; }
+        }
+    }
+    s.updated_at = params.now;
+"#;
+
+const PORT_SCRIPT: &str = r#"
+    def s = ctx._source;
+    if (s.domain == null) { ctx.op = 'noop'; return; }
+    s.port_pending_until = null;
+    s.next_scan_at = params.next_scan_at;
+    if (params.completed) { s.last_scanned_at = params.now; }
+    s.updated_at = params.now;
+"#;
+
+fn mapping() -> Value {
+    json!({
+        "dynamic": "strict",
+        "_meta": {"application": "network-mapping", "schema_version": ASSET_SCHEMA_VERSION,
+                  "purpose": "domain discovery assets (authoritative)"},
+        "properties": {
+            "tenant_id": {"type": "keyword"}, "scope_id": {"type": "keyword"},
+            "owner_id": {"type": "integer"},
+            "domain": {"type": "keyword"}, "domain_reversed": {"type": "keyword"},
+            "labels": {"type": "keyword"}, "suffix": {"type": "keyword"},
+            "status": {"type": "keyword"}, "sources": {"type": "keyword"},
+            "confidence": {"type": "short"}, "depth": {"type": "byte"},
+            "first_seen_at": {"type": "date"}, "last_seen_at": {"type": "date"},
+            "last_checked_at": {"type": "date"}, "last_resolved_at": {"type": "date"},
+            "last_scanned_at": {"type": "date"}, "unresolved_streak": {"type": "short"},
+            "addresses": {"type": "ip"}, "cname": {"type": "keyword"},
+            "in_authorized_network": {"type": "boolean"},
+            "dns_task_id": {"type": "keyword"}, "port_task_id": {"type": "keyword"},
+            "next_resolve_at": {"type": "date"}, "dns_pending_until": {"type": "date"},
+            "next_scan_at": {"type": "date"}, "port_pending_until": {"type": "date"},
+            "updated_at": {"type": "date"}
+        }
+    })
+}
+
+pub(crate) fn reversed_domain(domain: &str) -> String {
+    let mut labels: Vec<&str> = domain.split('.').collect();
+    labels.reverse();
+    let mut reversed = labels.join(".");
+    reversed.push('.');
+    reversed
+}
+
+fn asset_id(scope: Uuid, domain: &str) -> String {
+    format!("{scope}:{domain}")
+}
+
+fn push_line(body: &mut String, value: &Value) {
+    body.push_str(&value.to_string());
+    body.push('\n');
+}
+
+/// Outcome of a bulk upsert: names that did not exist before in this scope.
+#[derive(Debug, Default)]
+pub(crate) struct UpsertOutcome {
+    pub created: Vec<String>,
+    pub updated: usize,
+    pub failed: usize,
+}
+
+impl ElasticsearchService {
+    pub(crate) fn domain_asset_index(&self) -> String {
+        format!("{}-domain-asset-v1", self.inner.config.dns_record_index)
+    }
+
+    pub(crate) async fn ensure_domain_asset_index(&self) -> Result<(), String> {
+        if !self.enabled() {
+            return Err("domain asset storage unavailable".into());
+        }
+        if self.inner.domain_asset_index_ready.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let index = self.domain_asset_index();
+        self.ensure_named_index(
+            &index,
+            &json!({"settings": scan_index_settings(self.inner.config.scan_number_of_replicas),
+                    "mappings": mapping()}),
+        )
+        .await?;
+        // Additive fields for indices created by an older build.
+        self.ensure_named_index_mapping(&index, &json!({"properties": mapping()["properties"]}))
+            .await?;
+        self.inner
+            .domain_asset_index_ready
+            .store(true, Ordering::Release);
+        Ok(())
+    }
+
+    async fn domain_asset_bulk(&self, body: &str) -> Result<Value, String> {
+        let result = self
+            .send_bulk_with_retry(
+                &format!("/{}/_bulk?refresh=wait_for", self.domain_asset_index()),
+                body,
+                false,
+            )
+            .await?;
+        Ok(result)
+    }
+
+    /// Scripted upsert: unions sources, keeps the earliest first-seen and the
+    /// smallest depth, recomputes confidence. Returns which names were new.
+    pub(crate) async fn upsert_domain_assets(
+        &self,
+        scope: Uuid,
+        owner: i32,
+        assets: &[AssetUpsert],
+    ) -> Result<UpsertOutcome, String> {
+        self.ensure_domain_asset_index().await?;
+        let now = Utc::now();
+        let weights = source_weights();
+        let mut outcome = UpsertOutcome::default();
+        for chunk in assets.chunks(BULK_CHUNK) {
+            let mut body = String::new();
+            for asset in chunk {
+                push_line(
+                    &mut body,
+                    &json!({"update": {"_id": asset_id(scope, &asset.domain), "retry_on_conflict": 5}}),
+                );
+                let labels: Vec<&str> = asset.domain.split('.').collect();
+                push_line(
+                    &mut body,
+                    &json!({
+                        "scripted_upsert": true,
+                        "upsert": {},
+                        "script": {"lang": "painless", "source": format!("{UPSERT_SCRIPT}{CONFIDENCE}"), "params": {
+                            "scope_id": scope, "owner_id": owner, "domain": asset.domain,
+                            "reversed": reversed_domain(&asset.domain), "labels": labels,
+                            "suffix": asset.suffix, "status": if asset.excluded { "excluded" } else { "candidate" },
+                            "source": asset.source, "depth": asset.depth, "now": now, "weights": weights,
+                        }}
+                    }),
+                );
+            }
+            let result = self.domain_asset_bulk(&body).await?;
+            for (item, asset) in result["items"].as_array().into_iter().flatten().zip(chunk) {
+                match item.pointer("/update/result").and_then(Value::as_str) {
+                    Some("created") => outcome.created.push(asset.domain.clone()),
+                    Some(_) => outcome.updated += 1,
+                    None => outcome.failed += 1,
+                }
+            }
+        }
+        if outcome.failed > 0 {
+            warn!(event = "DomainAssetUpsertPartial", scope = %scope, failed = outcome.failed);
+        }
+        Ok(outcome)
+    }
+
+    /// Writes DNS verification outcomes. `completed=false` (task failed or was
+    /// cancelled) only releases the pending marker and schedules a retry.
+    pub(crate) async fn reconcile_domain_resolutions(
+        &self,
+        scope: Uuid,
+        resolutions: &[DnsResolution],
+        completed: bool,
+        next_resolve_at: DateTime<Utc>,
+    ) -> Result<(), String> {
+        self.ensure_domain_asset_index().await?;
+        let now = Utc::now();
+        let weights = source_weights();
+        for chunk in resolutions.chunks(BULK_CHUNK) {
+            let mut body = String::new();
+            for item in chunk {
+                push_line(
+                    &mut body,
+                    &json!({"update": {"_id": asset_id(scope, &item.domain), "retry_on_conflict": 5}}),
+                );
+                push_line(
+                    &mut body,
+                    &json!({"script": {"lang": "painless", "source": format!("{RESOLVE_SCRIPT}{CONFIDENCE}"), "params": {
+                        "now": now, "next_resolve_at": next_resolve_at, "completed": completed,
+                        "resolved": item.resolved(), "addresses": item.addresses.iter().map(ToString::to_string).collect::<Vec<_>>(),
+                        "cname": item.cname, "authorized": item.authorized, "weights": weights,
+                    }}}),
+                );
+            }
+            // Missing documents (scope deleted meanwhile) surface as item errors; ignore them.
+            self.domain_asset_bulk(&body).await?;
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn reconcile_domain_port_scans(
+        &self,
+        scope: Uuid,
+        domains: &[String],
+        completed: bool,
+        next_scan_at: DateTime<Utc>,
+    ) -> Result<(), String> {
+        self.ensure_domain_asset_index().await?;
+        let now = Utc::now();
+        for chunk in domains.chunks(BULK_CHUNK) {
+            let mut body = String::new();
+            for domain in chunk {
+                push_line(
+                    &mut body,
+                    &json!({"update": {"_id": asset_id(scope, domain), "retry_on_conflict": 5}}),
+                );
+                push_line(
+                    &mut body,
+                    &json!({"script": {"lang": "painless", "source": PORT_SCRIPT, "params": {
+                        "now": now, "next_scan_at": next_scan_at, "completed": completed,
+                    }}}),
+                );
+            }
+            self.domain_asset_bulk(&body).await?;
+        }
+        Ok(())
+    }
+
+    /// Partial update marking assets as handed to a scanner task.
+    pub(crate) async fn mark_domain_assets_pending(
+        &self,
+        scope: Uuid,
+        domains: &[String],
+        stage: &str,
+        task_id: &str,
+        pending_until: DateTime<Utc>,
+    ) -> Result<(), String> {
+        let (task_field, pending_field) = if stage == "dns" {
+            ("dns_task_id", "dns_pending_until")
+        } else {
+            ("port_task_id", "port_pending_until")
+        };
+        let mut body = String::new();
+        for domain in domains {
+            push_line(
+                &mut body,
+                &json!({"update": {"_id": asset_id(scope, domain), "retry_on_conflict": 5}}),
+            );
+            push_line(
+                &mut body,
+                &json!({"doc": {task_field: task_id, pending_field: pending_until}}),
+            );
+        }
+        if body.is_empty() {
+            return Ok(());
+        }
+        self.domain_asset_bulk(&body).await.map(|_| ())
+    }
+
+    /// Makes the given assets due for DNS verification immediately.
+    pub(crate) async fn requeue_domain_resolutions(
+        &self,
+        scope: Uuid,
+        domains: &[String],
+    ) -> Result<usize, String> {
+        self.ensure_domain_asset_index().await?;
+        let mut body = String::new();
+        for domain in domains {
+            push_line(
+                &mut body,
+                &json!({"update": {"_id": asset_id(scope, domain), "retry_on_conflict": 5}}),
+            );
+            push_line(
+                &mut body,
+                &json!({"doc": {"next_resolve_at": Utc::now(), "dns_pending_until": null}}),
+            );
+        }
+        if body.is_empty() {
+            return Ok(0);
+        }
+        let result = self.domain_asset_bulk(&body).await?;
+        Ok(result["items"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|item| {
+                item.pointer("/update/status")
+                    .and_then(Value::as_u64)
+                    .is_some_and(|status| status < 300)
+            })
+            .count())
+    }
+
+    /// Oldest-due assets that need DNS verification.
+    pub(crate) async fn due_domain_resolutions(
+        &self,
+        scope: Uuid,
+        limit: usize,
+    ) -> Result<Vec<String>, String> {
+        self.ensure_domain_asset_index().await?;
+        let result = self
+            .domain_asset_search(&json!({
+                "size": limit, "_source": ["domain"], "track_total_hits": false,
+                "query": {"bool": {
+                    "filter": [{"term": {"scope_id": scope}}, {"range": {"next_resolve_at": {"lte": "now"}}}],
+                    "must_not": [{"term": {"status": "excluded"}}, {"range": {"dns_pending_until": {"gt": "now"}}}]
+                }},
+                "sort": [{"next_resolve_at": "asc"}, {"domain": "asc"}]
+            }))
+            .await?;
+        Ok(hits(&result)
+            .filter_map(|hit| hit.pointer("/_source/domain").and_then(Value::as_str))
+            .map(str::to_owned)
+            .collect())
+    }
+
+    /// Resolved assets inside authorized networks whose port scan is due.
+    pub(crate) async fn due_domain_port_scans(
+        &self,
+        scope: Uuid,
+        limit: usize,
+    ) -> Result<Vec<(String, Vec<String>)>, String> {
+        self.ensure_domain_asset_index().await?;
+        let result = self
+            .domain_asset_search(&json!({
+                "size": limit, "_source": ["domain", "addresses"], "track_total_hits": false,
+                "query": {"bool": {
+                    "filter": [{"term": {"scope_id": scope}}, {"term": {"status": "resolved"}},
+                               {"term": {"in_authorized_network": true}},
+                               {"range": {"next_scan_at": {"lte": "now"}}}],
+                    "must_not": [{"range": {"port_pending_until": {"gt": "now"}}}]
+                }},
+                "sort": [{"next_scan_at": "asc"}, {"domain": "asc"}]
+            }))
+            .await?;
+        Ok(hits(&result)
+            .filter_map(|hit| {
+                let domain = hit.pointer("/_source/domain")?.as_str()?.to_owned();
+                let addresses = hit
+                    .pointer("/_source/addresses")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect();
+                Some((domain, addresses))
+            })
+            .collect())
+    }
+
+    pub(crate) async fn domain_asset_search(&self, body: &Value) -> Result<Value, String> {
+        self.ensure_domain_asset_index().await?;
+        let result = self
+            .send_json_request(
+                ElasticsearchOperation::AssetSearch,
+                Method::POST,
+                &format!("/{}/_search", self.domain_asset_index()),
+                |request| request.json(body),
+            )
+            .await?;
+        validate_scan_search_response(&result)?;
+        Ok(result)
+    }
+
+    pub(crate) async fn domain_asset_get(
+        &self,
+        scope: Uuid,
+        domain: &str,
+    ) -> Result<Option<Value>, String> {
+        self.ensure_domain_asset_index().await?;
+        let response = self
+            .send_request(
+                ElasticsearchOperation::AssetSearch,
+                Method::GET,
+                &format!(
+                    "/{}/_doc/{}",
+                    self.domain_asset_index(),
+                    percent_encoding::utf8_percent_encode(
+                        &asset_id(scope, domain),
+                        percent_encoding::NON_ALPHANUMERIC
+                    )
+                ),
+                |request| request,
+            )
+            .await?;
+        if response.status() == StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        if !response.status().is_success() {
+            return Err(response_error(response).await);
+        }
+        let mut document = response_json(response).await?;
+        Ok(Some(document["_source"].take()))
+    }
+
+    /// Asynchronous `_update_by_query`/`_delete_by_query`; returns the ES task id.
+    async fn domain_asset_by_query(&self, action: &str, body: &Value) -> Result<(), String> {
+        self.ensure_domain_asset_index().await?;
+        self.send_json_request(
+            ElasticsearchOperation::BulkWrite,
+            Method::POST,
+            &format!(
+                "/{}/{action}?conflicts=proceed&wait_for_completion=false&slices=auto",
+                self.domain_asset_index()
+            ),
+            |request| request.json(body),
+        )
+        .await
+        .map(|_| ())
+    }
+
+    pub(crate) async fn delete_scope_domain_assets(&self, scope: Uuid) -> Result<(), String> {
+        self.domain_asset_by_query(
+            "_delete_by_query",
+            &json!({"query": {"term": {"scope_id": scope}}}),
+        )
+        .await
+    }
+
+    /// Re-evaluates exclusion after a scope edit: matching names become
+    /// `excluded`, previously excluded names that are allowed again restart.
+    pub(crate) async fn apply_domain_exclusions(
+        &self,
+        scope: Uuid,
+        excluded: &BTreeSet<String>,
+    ) -> Result<(), String> {
+        let matches: Vec<Value> = excluded
+            .iter()
+            .flat_map(|name| {
+                [
+                    json!({"term": {"domain": name}}),
+                    json!({"prefix": {"domain_reversed": reversed_domain(name)}}),
+                ]
+            })
+            .collect();
+        if !matches.is_empty() {
+            self.domain_asset_by_query("_update_by_query", &json!({
+                "query": {"bool": {"filter": [{"term": {"scope_id": scope}}],
+                    "should": matches.clone(), "minimum_should_match": 1,
+                    "must_not": [{"term": {"status": "excluded"}}]}},
+                "script": {"lang": "painless", "source": "ctx._source.status = 'excluded'; ctx._source.updated_at = params.now;",
+                           "params": {"now": Utc::now()}}
+            }))
+            .await?;
+        }
+        self.domain_asset_by_query("_update_by_query", &json!({
+            "query": {"bool": {"filter": [{"term": {"scope_id": scope}}, {"term": {"status": "excluded"}}],
+                "must_not": matches}},
+            "script": {"lang": "painless",
+                       "source": "ctx._source.status = 'candidate'; ctx._source.next_resolve_at = params.now; ctx._source.updated_at = params.now;",
+                       "params": {"now": Utc::now()}}
+        }))
+        .await
+    }
+
+    /// Current A/AAAA/CNAME records for `domains` seen at or after `since_ms`.
+    pub(crate) async fn current_domain_records(
+        &self,
+        domains: &[String],
+        view: &str,
+        since_ms: i64,
+    ) -> Result<Vec<Value>, String> {
+        if domains.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut records = Vec::new();
+        let mut after: Option<Value> = None;
+        loop {
+            let mut body = json!({
+                "size": 5000, "track_total_hits": false,
+                "_source": ["domain", "record_type", "ip", "target_domain"],
+                "query": {"bool": {"filter": [
+                    {"term": {"tenant_id": "default"}}, {"term": {"state": "active"}},
+                    {"term": {"dns_view_id": view}}, {"terms": {"domain": domains}},
+                    {"terms": {"record_type": ["A", "AAAA", "CNAME"]}},
+                    {"range": {"last_seen_ms": {"gte": since_ms}}}
+                ]}},
+                "sort": [{"domain": "asc"}, {"record_type": "asc"}, {"value": "asc"}]
+            });
+            if let Some(after) = after.take() {
+                body["search_after"] = after;
+            }
+            let result = self
+                .send_json_request(
+                    ElasticsearchOperation::DomainFilter,
+                    Method::POST,
+                    &format!("/{}/_search", self.inner.config.dns_record_index),
+                    |request| request.json(&body),
+                )
+                .await?;
+            validate_scan_search_response(&result)?;
+            let page: Vec<Value> = hits(&result).cloned().collect();
+            let full = page.len() == 5000;
+            after = page.last().and_then(|hit| hit.get("sort").cloned());
+            records.extend(page.into_iter().map(|mut hit| hit["_source"].take()));
+            if !full || records.len() > 200_000 {
+                break;
+            }
+        }
+        Ok(records)
+    }
+}
+
+fn hits(result: &Value) -> impl Iterator<Item = &Value> {
+    result
+        .pointer("/hits/hits")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reversed_domains_support_suffix_prefix_queries() {
+        assert_eq!(reversed_domain("a.b.example.com"), "com.example.b.a.");
+        let suffix = reversed_domain("example.com");
+        assert!(reversed_domain("x.example.com").starts_with(&suffix));
+        assert!(!reversed_domain("badexample.com").starts_with(&suffix));
+    }
+
+    #[test]
+    fn mapping_is_strict_and_covers_scheduler_fields() {
+        let mapping = mapping();
+        assert_eq!(mapping["dynamic"], "strict");
+        for field in [
+            "next_resolve_at",
+            "dns_pending_until",
+            "next_scan_at",
+            "port_pending_until",
+            "domain_reversed",
+        ] {
+            assert!(mapping["properties"].get(field).is_some(), "{field}");
+        }
+    }
+
+    async fn refresh(service: &ElasticsearchService, index: &str) {
+        service
+            .send_json_request(
+                ElasticsearchOperation::IndexAdmin,
+                Method::POST,
+                &format!("/{index}/_refresh"),
+                |r| r,
+            )
+            .await
+            .unwrap();
+    }
+
+    async fn status_of(service: &ElasticsearchService, scope: Uuid, domain: &str) -> Value {
+        service
+            .domain_asset_get(scope, domain)
+            .await
+            .unwrap()
+            .unwrap()
+    }
+
+    async fn search_count(service: &ElasticsearchService, scope: Uuid, query: &str) -> u64 {
+        let filter = crate::domain_scope::query::compile(query).unwrap();
+        let result = service
+            .domain_asset_search(&json!({"size": 0, "track_total_hits": true,
+                "query": {"bool": {"filter": [{"term": {"scope_id": scope}}, filter]}}}))
+            .await
+            .unwrap();
+        result
+            .pointer("/hits/total/value")
+            .and_then(Value::as_u64)
+            .unwrap()
+    }
+
+    /// Polls asynchronous by-query updates until `check` holds (max ~15s).
+    async fn eventually<F, Fut>(mut check: F)
+    where
+        F: FnMut() -> Fut,
+        Fut: std::future::Future<Output = bool>,
+    {
+        for _ in 0..30 {
+            if check().await {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        panic!("condition not reached");
+    }
+
+    #[tokio::test]
+    #[ignore = "requires STORAGE_TEST_CONFIG_PATH and creates isolated local ES resources"]
+    async fn live_domain_asset_lifecycle_scripts_and_queries() {
+        use crate::domain_scope::{AssetUpsert, DnsResolution};
+        let config_path = std::env::var("STORAGE_TEST_CONFIG_PATH").expect("test config path");
+        let mut config = crate::config::Config::from_file(config_path).elasticsearch;
+        config.dns_record_index = format!("nm-test-dns-records-{}", Uuid::new_v4().simple());
+        let record_index = config.dns_record_index.clone();
+        let service = ElasticsearchService::new(config).unwrap();
+        let asset_index = service.domain_asset_index();
+        let scope = Uuid::now_v7();
+        let asset = |domain: &str, source: &str, excluded: bool| AssetUpsert {
+            domain: domain.into(),
+            suffix: "example.com".into(),
+            source: source.into(),
+            depth: 1,
+            excluded,
+        };
+        let outcome = async {
+            // Upsert creates, then merges sources/depth and recomputes confidence.
+            let first = service
+                .upsert_domain_assets(
+                    scope,
+                    7,
+                    &[
+                        asset("a.example.com", "ct_crtsh", false),
+                        asset("b.example.com", "ct_crtsh", false),
+                        asset("c.example.com", "ct_crtsh", true),
+                    ],
+                )
+                .await
+                .unwrap();
+            assert_eq!(first.created.len(), 3);
+            let mut seed = asset("a.example.com", "seed", false);
+            seed.depth = 0;
+            let second = service
+                .upsert_domain_assets(scope, 7, &[seed])
+                .await
+                .unwrap();
+            assert!(second.created.is_empty() && second.updated == 1);
+            let a = status_of(&service, scope, "a.example.com").await;
+            assert_eq!(a["sources"], json!(["ct_crtsh", "seed"]));
+            assert_eq!(a["depth"], 0);
+            assert_eq!(a["confidence"], 100);
+            assert_eq!(a["domain_reversed"], "com.example.a.");
+            assert_eq!(
+                status_of(&service, scope, "c.example.com").await["status"],
+                "excluded"
+            );
+
+            // DNS scheduling: excluded names are never due; pending names are skipped.
+            let mut due = service.due_domain_resolutions(scope, 10).await.unwrap();
+            due.sort();
+            assert_eq!(due, vec!["a.example.com", "b.example.com"]);
+            service
+                .mark_domain_assets_pending(
+                    scope,
+                    &["a.example.com".into()],
+                    "dns",
+                    "task-1",
+                    Utc::now() + chrono::Duration::hours(1),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                service.due_domain_resolutions(scope, 10).await.unwrap(),
+                vec!["b.example.com"]
+            );
+
+            // Real DNS records feed reconciliation.
+            service
+                .ensure_named_index(&record_index, &dns_record_index_definition(0))
+                .await
+                .unwrap();
+            let now_ms = Utc::now().timestamp_millis();
+            for (id, domain, kind, ip, target) in [
+                ("1", "a.example.com", "A", Some("203.0.113.5"), None),
+                (
+                    "2",
+                    "a.example.com",
+                    "CNAME",
+                    None,
+                    Some("edge.example.net"),
+                ),
+                ("3", "zzz.example.com", "A", Some("203.0.113.6"), None),
+            ] {
+                let mut doc = json!({"tenant_id": "default", "dns_view_id": "system", "domain": domain, "record_type": kind,
+                    "value": ip.or(target).unwrap(), "state": "active", "last_seen_ms": now_ms});
+                if let Some(ip) = ip {
+                    doc["ip"] = json!(ip);
+                }
+                if let Some(target) = target {
+                    doc["target_domain"] = json!(target);
+                }
+                service
+                    .send_json_request(
+                        ElasticsearchOperation::BulkWrite,
+                        Method::PUT,
+                        &format!("/{record_index}/_doc/{id}?refresh=true"),
+                        |r| r.json(&doc),
+                    )
+                    .await
+                    .unwrap();
+            }
+            let domains = vec!["a.example.com".to_owned(), "b.example.com".to_owned()];
+            let records = service
+                .current_domain_records(&domains, "system", now_ms - 1000)
+                .await
+                .unwrap();
+            assert_eq!(records.len(), 2);
+            let scope_config = crate::domain_scope::ScopeConfig {
+                domains: ["example.com".into()].into(),
+                authorized_cidrs: vec!["203.0.113.0/24".parse().unwrap()],
+                ..Default::default()
+            }
+            .normalize()
+            .unwrap();
+            let resolutions: Vec<DnsResolution> =
+                crate::domain_scope::scheduler::resolutions(&scope_config, &domains, &records);
+            let next = Utc::now() + chrono::Duration::hours(24);
+            service
+                .reconcile_domain_resolutions(scope, &resolutions, true, next)
+                .await
+                .unwrap();
+            let a = status_of(&service, scope, "a.example.com").await;
+            assert_eq!(a["status"], "resolved");
+            assert_eq!(a["addresses"], json!(["203.0.113.5"]));
+            assert_eq!(a["cname"], "edge.example.net");
+            assert_eq!(a["in_authorized_network"], true);
+            assert!(a["dns_pending_until"].is_null() && a["next_scan_at"].is_string());
+            let b = status_of(&service, scope, "b.example.com").await;
+            assert_eq!(
+                (b["status"].as_str(), b["unresolved_streak"].as_i64()),
+                (Some("candidate"), Some(1))
+            );
+            assert!(
+                service
+                    .due_domain_resolutions(scope, 10)
+                    .await
+                    .unwrap()
+                    .is_empty(),
+                "next window is in the future"
+            );
+
+            // Port scheduling and reconciliation.
+            let ports = service.due_domain_port_scans(scope, 10).await.unwrap();
+            assert_eq!(
+                ports,
+                vec![("a.example.com".to_owned(), vec!["203.0.113.5".to_owned()])]
+            );
+            service
+                .reconcile_domain_port_scans(scope, &["a.example.com".into()], true, next)
+                .await
+                .unwrap();
+            assert!(
+                service
+                    .due_domain_port_scans(scope, 10)
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+            assert!(
+                status_of(&service, scope, "a.example.com").await["last_scanned_at"].is_string()
+            );
+
+            // Query language against real mappings.
+            assert_eq!(
+                search_count(&service, scope, "domain = \"*.example.com\"").await,
+                3
+            );
+            assert_eq!(
+                search_count(&service, scope, "status = resolved AND ip = 203.0.113.0/24").await,
+                1
+            );
+            assert_eq!(
+                search_count(&service, scope, "source IN (seed) OR confidence < 50").await,
+                3
+            );
+            assert_eq!(
+                search_count(&service, scope, "EXISTS(cname) AND first_seen >= now-1d").await,
+                1
+            );
+            assert_eq!(search_count(&service, scope, "exam").await, 3);
+
+            // Requeue makes a name due again.
+            assert_eq!(
+                service
+                    .requeue_domain_resolutions(scope, &["a.example.com".into()])
+                    .await
+                    .unwrap(),
+                1
+            );
+            assert_eq!(
+                service.due_domain_resolutions(scope, 10).await.unwrap(),
+                vec!["a.example.com"]
+            );
+
+            // Exclusion edits run asynchronously: b becomes excluded, c is restored.
+            service
+                .apply_domain_exclusions(scope, &["b.example.com".to_owned()].into())
+                .await
+                .unwrap();
+            eventually(|| async {
+                refresh(&service, &asset_index).await;
+                status_of(&service, scope, "b.example.com").await["status"] == "excluded"
+                    && status_of(&service, scope, "c.example.com").await["status"] == "candidate"
+            })
+            .await;
+
+            // Scope purge removes every asset of the scope.
+            service.delete_scope_domain_assets(scope).await.unwrap();
+            eventually(|| async {
+                refresh(&service, &asset_index).await;
+                search_count(&service, scope, "").await == 0
+            })
+            .await;
+        };
+        let result =
+            futures_util::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(outcome)).await;
+        for index in [&asset_index, &record_index] {
+            let _ = service
+                .send_json_request(
+                    ElasticsearchOperation::IndexAdmin,
+                    Method::DELETE,
+                    &format!("/{index}"),
+                    |r| r,
+                )
+                .await;
+        }
+        if let Err(panic) = result {
+            std::panic::resume_unwind(panic);
+        }
+    }
+}

@@ -2,6 +2,38 @@
 
 控制台“域名发现”支持从 crt.sh 搜索种子域及其后代，补充完整证书 SAN，展示证书关联并将选中名称交给现有 DNS 扫描器验证。证书记录不证明资产归属、当前解析或服务存活。
 
+## 发现范围（v2）
+
+发现范围是持续运行的域名资产发现单元，取代旧版 `automatic_target.domain_discovery` 规则；本页其余章节描述的一次性 crt.sh 查询保留为“快速查询”。
+
+### 模型
+
+- **范围（PostgreSQL `domain_scope`）**：名称、所有者、启用状态、修订号与校验后的 `config`（JSONB）：`mode`（`paused` / `discover` / `resolve` / `scan`）、`domains`（根域种子）、`networks`（网段种子）、派生的 `suffixes`、`included_roots`、`network_domains`、`excluded_domains`、`authorized_cidrs`、`excluded_cidrs`、`resolver_id`、`ports`、`modules`（`ct_crtsh`、`local_inventory` 的开关与周期）、`root_inclusion`（默认 `auto`，可选 `auto_passive` / `manual`）、`max_auto_roots_per_day`（默认 1000，范围 1～100000）与 `budget`（深度、复查/复扫/重试周期、批量）。
+- **域名资产（Elasticsearch `<dns_record_index>-domain-asset-v1`，权威存储）**：文档 ID 为 `{scope_id}:{domain}`；字段含状态（`candidate` / `resolved` / `unresolved` / `excluded` 等）、来源集合、置信度、深度、首次/最近发现、最近解析、解析地址、CNAME、是否在授权网段、调度时间点。写入使用 `_bulk` 脚本化 upsert，在 ES 内合并来源、保留最早首次发现并重算置信度；不设总量上限。PostgreSQL 不保存逐域名数据。
+- **运行**：模块运行复用 `domain_discovery_job`（新增 `scope_id`、`scope_revision`、`module`、`run_trigger`），沿用租约、重试与证据快照。扫描任务通过 `domain_scope_task` 记录，完成后回写资产。
+
+### 调度
+
+`domain-scope-scheduler` 每 5 秒运行（会话级 advisory lock 保证单实例）：撤销修订已变化的作业与任务 → 清理已删除范围的资产 → 应用新修订的种子与排除 → 回写已完成任务 → 按周期排队模块作业 → 为到期资产生成 DNS 解析任务（`dns_records`）→ 为授权网段内已解析资产生成端口扫描任务（`port_only`）。任务以范围所有者身份创建，`generation_strategy='domain_scope'`；`dns_scan_task_enabled` 在领取、续租与入库时校验范围修订、模式、域名边界与 IP 授权（范围授权网段 ∩ 平台 DNS 后续扫描策略）。全局上限：自动模块作业 8 个，DNS 与端口任务各 100 个。
+
+### 权限
+
+所有者管理自己的范围（需 `allows_automatic_scan`，即管理员或旧版普通用户）；解析/扫描模式保存与生成任务时均校验扫描授权。`search_all_data` 可查看全部范围与资产列表，`read_all_assets` 可查看他人范围的资产详情，修改他人范围仅限管理员。受限用户在具备 `read_results` 时可只读访问。
+
+### 迁移（两个版本下线）
+
+启动后调度器一次性导入旧配置：每条根域规则生成一个范围（`legacy_key=roots:<root>`），自动枚举生成一个网段范围（`legacy_key=inventory`），`automatic_domain_candidate` 导入为资产；完成后写入 `domain_scope_migration`。此后旧调度器只撤销失效任务、不再创建新任务，`POST /api/config/runtime/automatic_target` 若修改 `domain_discovery` 返回 409 `legacy_config_migrated`。旧 SQL 函数与表在本版本保留，下一版本移除。
+
+### API
+
+- `GET/POST /api/domain-scopes`；`GET/PUT/DELETE /api/domain-scopes/{id}`（PUT 需 `revision`）。
+- `POST /api/domain-scopes/{id}/runs`（`modules` 可选）；`GET /api/domain-scopes/{id}/runs`；`GET /api/domain-scopes/{id}/overview`。
+- `GET /api/domain-assets/search?q=&scope=&sort=&order=&after=&size=`：查询语法字段 `domain`（支持 `*.example.com`）、`suffix`、`label`、`status`、`source`、`confidence`、`depth`、`first_seen`、`last_seen`、`last_resolved`、`ip`（地址或网段）、`cname`、`authorized`、`scope`；操作符与全局搜索一致；`after` 为上一页返回的 `next`。
+- `GET /api/domain-scopes/{id}/assets/{domain}`；`POST .../assets/import`（1～10000）；`POST .../assets/resolve`（1～500）。
+- SSE：`/api/domain-scopes/events`、`/api/domain-scopes/{id}/events`。
+
+迁移脚本 `source/database/migrate_domain_scope.sql` 幂等。PostgreSQL 集成测试：`STORAGE_TEST_DATABASE_URL=... cargo test --lib domain_scope -- --ignored`。
+
 ## 使用
 
 1. 输入明确种子域，默认不向上扩大到注册域。例如 `api.example.com` 只查询该名称和其后代。

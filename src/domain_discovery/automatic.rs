@@ -67,7 +67,16 @@ async fn tick(pool: &Pool, paused: bool, discovery_available: bool) -> Result<()
         .filter(|ports| !ports.is_empty())
         .unwrap_or(DEFAULT_COMMON_SCAN_PORTS);
     revoke_pending(&tx).await?;
-    if paused || !config.enabled {
+    // Release N of the v2 migration: imported rules are run by domain scopes;
+    // this scheduler only lets in-flight legacy work finish.
+    let frozen: bool = tx
+        .query_one(
+            "SELECT EXISTS(SELECT 1 FROM domain_scope_migration WHERE key=$1)",
+            &[&crate::domain_scope::legacy::MIGRATION_KEY],
+        )
+        .await?
+        .get(0);
+    if paused || !config.enabled || frozen {
         return Ok(tx.commit().await?);
     }
     let Some(row) = tx
@@ -317,7 +326,7 @@ async fn ordered_rules(
     .await
 }
 
-async fn scanner_available(
+pub(crate) async fn scanner_available(
     tx: &Transaction<'_>,
     family: &str,
     profile: &str,
@@ -565,7 +574,10 @@ fn scan_ports<'a>(rule: &'a Value, common_ports: &'a str) -> &'a str {
         .unwrap_or(common_ports)
 }
 
-async fn insert_execution(tx: &Transaction<'_>, task: i32) -> Result<(), tokio_postgres::Error> {
+pub(crate) async fn insert_execution(
+    tx: &Transaction<'_>,
+    task: i32,
+) -> Result<(), tokio_postgres::Error> {
     tx.execute(
         "INSERT INTO scan_task_execution (execution_id,task_id) VALUES ($1,$2)",
         &[&Uuid::now_v7().to_string(), &task],

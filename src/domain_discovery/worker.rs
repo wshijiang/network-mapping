@@ -37,7 +37,7 @@ pub(super) async fn process_one(
     let tx = c.transaction().await?;
     tx.execute("UPDATE domain_discovery_job SET status='failed',last_error='attempts_exhausted',updated_at=NOW() WHERE attempts>=3 AND (status='pending' OR (status='running' AND lease_until<NOW()))", &[]).await?;
     tx.execute("UPDATE domain_discovery_job j SET status='cancelled',last_error='owner_unavailable',claim_token=NULL,lease_until=NULL,updated_at=NOW() FROM users u WHERE j.owner_id=u.id AND (u.disabled_at IS NOT NULL OR u.deleted_at IS NOT NULL) AND j.status IN ('pending','running')", &[]).await?;
-    let row=tx.query_opt("SELECT j.* FROM domain_discovery_job j JOIN users u ON u.id=j.owner_id WHERE u.disabled_at IS NULL AND u.deleted_at IS NULL AND ((j.status='pending' AND j.available_at<=NOW()) OR (j.status='running' AND j.lease_until<NOW())) AND j.attempts<3 AND (j.automatic_rule IS NULL OR automatic_domain_rule_active(j.automatic_rule)) ORDER BY j.created_at FOR UPDATE OF j SKIP LOCKED LIMIT 1", &[]).await?;
+    let row=tx.query_opt("SELECT j.* FROM domain_discovery_job j JOIN users u ON u.id=j.owner_id WHERE u.disabled_at IS NULL AND u.deleted_at IS NULL AND ((j.status='pending' AND j.available_at<=NOW()) OR (j.status='running' AND j.lease_until<NOW())) AND j.attempts<3 AND (j.automatic_rule IS NULL OR automatic_domain_rule_active(j.automatic_rule)) AND (j.scope_id IS NULL OR domain_scope_job_active(j.scope_id, j.scope_revision)) ORDER BY j.created_at FOR UPDATE OF j SKIP LOCKED LIMIT 1", &[]).await?;
     let Some(row) = row else {
         tx.commit().await?;
         return Ok(false);
@@ -47,6 +47,8 @@ pub(super) async fn process_one(
     let seed: String = row.get("seed");
     let related: bool = row.get("include_related");
     let automatic_rule: Option<Value> = row.get("automatic_rule");
+    let scope_id: Option<Uuid> = row.get("scope_id");
+    let module: Option<String> = row.get("module");
     let attempt: i64 = i64::from(row.get::<_, i32>("attempts")) + 1;
     let token = Uuid::new_v4();
     let limits_document: Option<Value> = row.get("limits_snapshot");
@@ -61,7 +63,53 @@ pub(super) async fn process_one(
     tx.execute("UPDATE domain_discovery_job SET status='running',attempts=attempts+1,claim_token=$2,lease_until=NOW()+INTERVAL '3 minutes',updated_at=NOW(),limits_snapshot=$3 WHERE id=$1", &[&id,&token,&limits_document]).await?;
     tx.commit().await?;
     drop(c);
-    let result = if let Some(rule) = automatic_rule
+    let scope = match scope_id {
+        Some(scope_id) => match crate::domain_scope::modules::load_scope(pool, scope_id).await {
+            Ok(Some((config, scope_owner))) => Some((scope_id, config, scope_owner)),
+            Ok(None) => {
+                fail(pool, id, token, "scope_deleted").await?;
+                return Ok(true);
+            }
+            Err(error) => {
+                tracing::warn!(event = "DomainScopeLoadFailed", %error, "域名发现范围读取失败，稍后重试");
+                retry(pool, id, token, "scope_unavailable").await?;
+                return Ok(true);
+            }
+        },
+        None => None,
+    };
+    let scope_inventory = scope
+        .as_ref()
+        .filter(|_| module.as_deref() == Some(crate::domain_scope::MODULE_LOCAL_INVENTORY));
+    let result = if let Some((_, config, _)) = scope_inventory {
+        match crate::domain_scope::modules::local_inventory(es, config, limits.discovery_names)
+            .await
+        {
+            Ok(names) => {
+                let mut evidence = Evidence::empty(&seed);
+                if names.truncated {
+                    evidence.truncate("discovery_names");
+                }
+                evidence.candidates = names
+                    .suffix
+                    .into_iter()
+                    .map(|name| (name, "inventory"))
+                    .chain(names.network.into_iter().map(|name| (name, "network")))
+                    .map(|(name, relation)| Candidate {
+                        name,
+                        relation: relation.into(),
+                        certificate_ids: vec![],
+                    })
+                    .collect();
+                Ok(evidence)
+            }
+            Err(error) => {
+                tracing::warn!(event = "DomainInventoryReadFailed", %error, "范围本地资产库读取失败，稍后重试");
+                retry(pool, id, token, "inventory_search_failed").await?;
+                return Ok(true);
+            }
+        }
+    } else if let Some(rule) = automatic_rule
         .as_ref()
         .filter(|rule| rule["source"] == "inventory")
     {
@@ -131,6 +179,69 @@ pub(super) async fn process_one(
                 retry(pool, id, token, "evidence_storage").await?;
                 return Ok(true);
             }
+            let mut stored_assets = None;
+            if let Some((scope_id, config, scope_owner)) = &scope {
+                let stored = if scope_inventory.is_some() {
+                    let (network, suffix): (Vec<_>, Vec<_>) = evidence
+                        .candidates
+                        .iter()
+                        .partition(|candidate| candidate.relation == "network");
+                    let names = |items: Vec<&Candidate>| {
+                        items.into_iter().map(|c| c.name.clone()).collect()
+                    };
+                    let first = crate::domain_scope::modules::store_names(
+                        pool,
+                        es,
+                        *scope_id,
+                        *scope_owner,
+                        config,
+                        names(suffix),
+                        crate::domain_scope::MODULE_LOCAL_INVENTORY,
+                        false,
+                    )
+                    .await;
+                    match first {
+                        Ok((stored, created)) => crate::domain_scope::modules::store_names(
+                            pool,
+                            es,
+                            *scope_id,
+                            *scope_owner,
+                            config,
+                            names(network),
+                            crate::domain_scope::MODULE_LOCAL_INVENTORY,
+                            true,
+                        )
+                        .await
+                        .map(|(more, more_created)| (stored + more, created + more_created)),
+                        Err(error) => Err(error),
+                    }
+                } else {
+                    crate::domain_scope::modules::store_names(
+                        pool,
+                        es,
+                        *scope_id,
+                        *scope_owner,
+                        config,
+                        crate::domain_scope::modules::certificate_names(
+                            &evidence.candidates,
+                            &seed,
+                        ),
+                        module
+                            .as_deref()
+                            .unwrap_or(crate::domain_scope::MODULE_CT_CRTSH),
+                        false,
+                    )
+                    .await
+                };
+                match stored {
+                    Ok(counts) => stored_assets = Some(counts),
+                    Err(error) => {
+                        tracing::warn!(event = "DomainAssetStoreFailed", %error, "域名资产写入失败，稍后重试");
+                        retry(pool, id, token, "asset_storage").await?;
+                        return Ok(true);
+                    }
+                }
+            }
             let state = if evidence.truncated
                 || evidence.incomplete_certificates > 0
                 || !evidence.source_errors.is_empty()
@@ -141,7 +252,7 @@ pub(super) async fn process_one(
             };
             let mut connection = pool.get().await?;
             let tx = connection.transaction().await?;
-            let completed = tx.execute("UPDATE domain_discovery_job SET status=$3,summary=$4,last_error=NULL,claim_token=NULL,lease_until=NULL,updated_at=NOW() WHERE id=$1 AND claim_token=$2 AND status='running' AND lease_until>NOW() AND (automatic_rule IS NULL OR automatic_domain_rule_active(automatic_rule))", &[&id,&token,&state,&json!({"domains":evidence.candidates.len(),"certificates":evidence.certificates.len(),"truncated":evidence.truncated,"incomplete_certificates":evidence.incomplete_certificates,"source_errors":evidence.source_errors})]).await?;
+            let completed = tx.execute("UPDATE domain_discovery_job SET status=$3,summary=$4,last_error=NULL,claim_token=NULL,lease_until=NULL,updated_at=NOW() WHERE id=$1 AND claim_token=$2 AND status='running' AND lease_until>NOW() AND (automatic_rule IS NULL OR automatic_domain_rule_active(automatic_rule))", &[&id,&token,&state,&json!({"domains":evidence.candidates.len(),"certificates":evidence.certificates.len(),"truncated":evidence.truncated,"incomplete_certificates":evidence.incomplete_certificates,"source_errors":evidence.source_errors,"stored":stored_assets.map(|counts| counts.0),"new_domains":stored_assets.map(|counts| counts.1)})]).await?;
             if completed == 1
                 && let Some(rule) = &automatic_rule
             {

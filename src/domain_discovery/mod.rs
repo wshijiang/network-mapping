@@ -1,6 +1,6 @@
 //! Passive certificate discovery. Evidence stays separate from DNS observations.
 pub(crate) mod automatic;
-mod automatic_config;
+pub(crate) mod automatic_config;
 mod client;
 mod routes;
 #[cfg(test)]

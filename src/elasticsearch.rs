@@ -11,6 +11,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::{Notify, Semaphore};
 
+mod domain_assets;
+pub(crate) use domain_assets::reversed_domain;
 mod domain_discovery;
 mod os_detection;
 pub(crate) mod product_rules;
@@ -223,6 +225,7 @@ struct ElasticsearchInner {
     search_value_cache: Arc<search_values::SearchValueCache>,
     scan_indices_ready: AtomicBool,
     observation_compatibility_ready: AtomicBool,
+    domain_asset_index_ready: AtomicBool,
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
@@ -537,6 +540,7 @@ impl ElasticsearchService {
                 search_value_cache: Arc::new(search_values::SearchValueCache::default()),
                 scan_indices_ready: AtomicBool::new(false),
                 observation_compatibility_ready: AtomicBool::new(false),
+                domain_asset_index_ready: AtomicBool::new(false),
             }),
         })
     }

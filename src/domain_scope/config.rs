@@ -1,0 +1,331 @@
+//! Validated scope configuration stored as JSONB in `domain_scope.config`.
+//! SQL guards read `mode`, `suffixes`, `excluded_domains`, `network_domains`,
+//! `authorized_cidrs` and `excluded_cidrs` directly, so their shape is stable.
+use crate::dns::canonical_scan_domain;
+use ipnet::IpNet;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
+
+pub const MAX_DOMAIN_SEEDS: usize = 1_000;
+pub const MAX_NETWORKS: usize = 256;
+pub const MAX_EXCLUDED_DOMAINS: usize = 1_024;
+pub const MAX_AUTO_ROOTS_PER_DAY: u32 = 100_000;
+pub const DEFAULT_AUTO_ROOTS_PER_DAY: u32 = 1_000;
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Mode {
+    Paused,
+    #[default]
+    Discover,
+    Resolve,
+    Scan,
+}
+
+impl Mode {
+    pub fn resolves(self) -> bool {
+        matches!(self, Self::Resolve | Self::Scan)
+    }
+}
+
+/// How related roots found outside the scope are admitted (see plan §6.5).
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RootInclusion {
+    #[default]
+    Auto,
+    AutoPassive,
+    Manual,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct ModuleSchedule {
+    pub enabled: bool,
+    pub interval_seconds: u32,
+}
+
+impl Default for ModuleSchedule {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            interval_seconds: 86_400,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct Modules {
+    pub ct_crtsh: ModuleSchedule,
+    pub local_inventory: ModuleSchedule,
+}
+
+impl Modules {
+    pub fn get(&self, module: &str) -> Option<&ModuleSchedule> {
+        match module {
+            super::MODULE_CT_CRTSH => Some(&self.ct_crtsh),
+            super::MODULE_LOCAL_INVENTORY => Some(&self.local_inventory),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct Budget {
+    pub max_depth: u8,
+    pub dns_refresh_seconds: u32,
+    pub port_refresh_seconds: u32,
+    pub retry_seconds: u32,
+    pub dns_batch_size: u16,
+    pub port_batch_size: u16,
+}
+
+impl Default for Budget {
+    fn default() -> Self {
+        Self {
+            max_depth: 2,
+            dns_refresh_seconds: 86_400,
+            port_refresh_seconds: 604_800,
+            retry_seconds: 900,
+            dns_batch_size: 250,
+            port_batch_size: 500,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct ScopeConfig {
+    pub mode: Mode,
+    /// Root domains supplied by the user; each becomes an in-scope suffix.
+    pub domains: BTreeSet<String>,
+    /// Networks whose locally known DNS names are discovery seeds.
+    pub networks: Vec<IpNet>,
+    /// Derived: `domains` plus included related roots. Read by SQL guards.
+    pub suffixes: BTreeSet<String>,
+    /// Related roots admitted automatically or manually (P1 fills this).
+    pub included_roots: BTreeSet<String>,
+    /// Names whose A/AAAA answers land in `networks` are in scope even without a suffix.
+    pub network_domains: bool,
+    pub excluded_domains: BTreeSet<String>,
+    pub authorized_cidrs: Vec<IpNet>,
+    pub excluded_cidrs: Vec<IpNet>,
+    pub resolver_id: String,
+    pub ports: String,
+    pub modules: Modules,
+    pub root_inclusion: RootInclusion,
+    pub max_auto_roots_per_day: u32,
+    pub budget: Budget,
+}
+
+impl Default for ScopeConfig {
+    fn default() -> Self {
+        Self {
+            mode: Mode::Discover,
+            domains: BTreeSet::new(),
+            networks: Vec::new(),
+            suffixes: BTreeSet::new(),
+            included_roots: BTreeSet::new(),
+            network_domains: false,
+            excluded_domains: BTreeSet::new(),
+            authorized_cidrs: Vec::new(),
+            excluded_cidrs: Vec::new(),
+            resolver_id: String::new(),
+            ports: String::new(),
+            modules: Modules::default(),
+            root_inclusion: RootInclusion::Auto,
+            max_auto_roots_per_day: DEFAULT_AUTO_ROOTS_PER_DAY,
+            budget: Budget::default(),
+        }
+    }
+}
+
+fn canonical_set(values: &BTreeSet<String>, label: &str) -> Result<BTreeSet<String>, String> {
+    values
+        .iter()
+        .map(|value| canonical_scan_domain(value).map_err(|_| format!("{label}无效：{value}")))
+        .collect()
+}
+
+fn canonical_networks(values: &[IpNet]) -> Vec<IpNet> {
+    let mut networks: Vec<IpNet> = values.iter().map(IpNet::trunc).collect();
+    networks.sort();
+    networks.dedup();
+    networks
+}
+
+fn in_range<T: PartialOrd + Copy>(value: T, min: T, max: T) -> bool {
+    value >= min && value <= max
+}
+
+impl ScopeConfig {
+    /// Canonicalizes names/networks, derives `suffixes` and checks every bound.
+    pub fn normalize(mut self) -> Result<Self, String> {
+        self.domains = canonical_set(&self.domains, "根域")?;
+        self.included_roots = canonical_set(&self.included_roots, "关联根域")?;
+        self.excluded_domains = canonical_set(&self.excluded_domains, "排除域名")?;
+        self.networks = canonical_networks(&self.networks);
+        self.authorized_cidrs = canonical_networks(&self.authorized_cidrs);
+        self.excluded_cidrs = canonical_networks(&self.excluded_cidrs);
+        self.resolver_id = self.resolver_id.trim().to_ascii_lowercase();
+        self.ports = self.ports.trim().to_owned();
+        self.suffixes = self
+            .domains
+            .iter()
+            .chain(self.included_roots.iter())
+            .cloned()
+            .collect();
+        if self.domains.is_empty() && self.networks.is_empty() {
+            return Err("至少需要一个根域或网段种子".into());
+        }
+        if self.domains.len() > MAX_DOMAIN_SEEDS
+            || self.included_roots.len() > MAX_DOMAIN_SEEDS * 10
+        {
+            return Err(format!("根域最多 {MAX_DOMAIN_SEEDS} 个"));
+        }
+        if self.excluded_domains.len() > MAX_EXCLUDED_DOMAINS {
+            return Err(format!("排除域名最多 {MAX_EXCLUDED_DOMAINS} 条"));
+        }
+        if [&self.networks, &self.authorized_cidrs, &self.excluded_cidrs]
+            .iter()
+            .any(|list| list.len() > MAX_NETWORKS)
+        {
+            return Err(format!("每类网段最多 {MAX_NETWORKS} 条"));
+        }
+        if self.network_domains && self.networks.is_empty() {
+            return Err("纳入网段内域名需要配置网段种子".into());
+        }
+        if self.mode == Mode::Scan && self.authorized_cidrs.is_empty() {
+            return Err("端口扫描模式需要配置授权网段".into());
+        }
+        if self.resolver_id.len() > 64
+            || !self
+                .resolver_id
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+        {
+            return Err("DNS 解析器预设 ID 无效".into());
+        }
+        if !self.ports.is_empty() {
+            crate::config::validate_port_list(&self.ports).map_err(|error| error.to_string())?;
+        }
+        for (name, schedule) in [
+            ("证书透明度", &self.modules.ct_crtsh),
+            ("本地资产库", &self.modules.local_inventory),
+        ] {
+            if !in_range(schedule.interval_seconds, 300, 2_592_000) {
+                return Err(format!("{name}模块的运行周期须为 300～2592000 秒"));
+            }
+        }
+        if !in_range(self.max_auto_roots_per_day, 1, MAX_AUTO_ROOTS_PER_DAY) {
+            return Err(format!(
+                "每日自动纳入根域上限须为 1～{MAX_AUTO_ROOTS_PER_DAY}"
+            ));
+        }
+        let budget = &self.budget;
+        if budget.max_depth > 5
+            || !in_range(budget.dns_refresh_seconds, 300, 2_592_000)
+            || !in_range(budget.port_refresh_seconds, 300, 31_536_000)
+            || !in_range(budget.retry_seconds, 30, 86_400)
+            || !in_range(budget.dns_batch_size, 1, 1_000)
+            || !in_range(budget.port_batch_size, 1, 500)
+        {
+            return Err("预算参数超出范围：深度 0～5，DNS 复查 300～2592000 秒，端口复扫 300～31536000 秒，重试 30～86400 秒，DNS 批量 1～1000，端口批量 1～500".into());
+        }
+        Ok(self)
+    }
+
+    /// Suffix that makes `name` in scope, longest match first.
+    pub fn matching_suffix(&self, name: &str) -> Option<&str> {
+        self.suffixes
+            .iter()
+            .filter(|suffix| within(name, suffix))
+            .max_by_key(|suffix| suffix.len())
+            .map(String::as_str)
+    }
+
+    pub fn excluded(&self, name: &str) -> bool {
+        self.excluded_domains.iter().any(|item| within(name, item))
+    }
+
+    pub fn ip_authorized(&self, ip: std::net::IpAddr) -> bool {
+        self.authorized_cidrs.iter().any(|net| net.contains(&ip))
+            && !self.excluded_cidrs.iter().any(|net| net.contains(&ip))
+    }
+
+    pub fn in_networks(&self, ip: std::net::IpAddr) -> bool {
+        self.networks.iter().any(|net| net.contains(&ip))
+    }
+}
+
+pub fn within(name: &str, suffix: &str) -> bool {
+    name == suffix
+        || (name.len() > suffix.len()
+            && name.ends_with(suffix)
+            && name.as_bytes()[name.len() - suffix.len() - 1] == b'.')
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn base() -> ScopeConfig {
+        ScopeConfig {
+            domains: ["Example.COM".into()].into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn normalize_derives_suffixes_and_defaults_to_auto_inclusion() {
+        let config = base().normalize().unwrap();
+        assert_eq!(config.suffixes, ["example.com".to_owned()].into());
+        assert_eq!(config.root_inclusion, RootInclusion::Auto);
+        assert_eq!(config.max_auto_roots_per_day, DEFAULT_AUTO_ROOTS_PER_DAY);
+    }
+
+    #[test]
+    fn auto_root_quota_is_user_configurable_within_bounds() {
+        let mut config = base();
+        config.max_auto_roots_per_day = MAX_AUTO_ROOTS_PER_DAY;
+        assert!(config.clone().normalize().is_ok());
+        config.max_auto_roots_per_day = 0;
+        assert!(config.clone().normalize().is_err());
+        config.max_auto_roots_per_day = MAX_AUTO_ROOTS_PER_DAY + 1;
+        assert!(config.normalize().is_err());
+    }
+
+    #[test]
+    fn scan_mode_requires_authorized_networks() {
+        let mut config = base();
+        config.mode = Mode::Scan;
+        assert!(config.clone().normalize().is_err());
+        config.authorized_cidrs = vec!["203.0.113.7/24".parse().unwrap()];
+        let config = config.normalize().unwrap();
+        assert_eq!(config.authorized_cidrs[0].to_string(), "203.0.113.0/24");
+    }
+
+    #[test]
+    fn requires_a_seed_and_rejects_invalid_names() {
+        assert!(ScopeConfig::default().normalize().is_err());
+        let mut config = base();
+        config.domains.insert("bad name".into());
+        assert!(config.normalize().is_err());
+    }
+
+    #[test]
+    fn suffix_matching_respects_label_boundaries() {
+        let mut config = base();
+        config.included_roots.insert("corp.example.net".into());
+        let config = config.normalize().unwrap();
+        assert_eq!(config.matching_suffix("a.example.com"), Some("example.com"));
+        assert_eq!(config.matching_suffix("badexample.com"), None);
+        assert_eq!(
+            config.matching_suffix("x.corp.example.net"),
+            Some("corp.example.net")
+        );
+        assert!(within("example.com", "example.com"));
+    }
+}

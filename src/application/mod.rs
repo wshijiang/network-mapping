@@ -744,6 +744,14 @@ pub async fn run(args: Clis) -> io::Result<()> {
         ),
     );
     background.spawn(
+        "domain-scope-scheduler",
+        crate::domain_scope::scheduler::run(
+            db_pool.clone(),
+            elasticsearch_service.clone(),
+            system_maintenance_state.clone(),
+        ),
+    );
+    background.spawn(
         "automatic-domain-discovery",
         crate::domain_discovery::automatic::run(
             db_pool.clone(),
