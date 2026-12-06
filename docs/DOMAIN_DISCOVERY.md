@@ -46,7 +46,7 @@
 
 ### 调度
 
-`domain-scope-scheduler` 每 5 秒运行（会话级 advisory lock 保证单实例）：撤销修订已变化的作业与任务 → 清理已删除范围的资产 → 应用新修订的种子与排除 → 回写已完成任务 → 按周期排队模块作业 → 为到期资产生成 DNS 解析任务（`dns_records`）→ 为授权网段内已解析资产生成端口扫描任务（`port_only`）。任务以范围所有者身份创建，`generation_strategy='domain_scope'`；`dns_scan_task_enabled` 在领取、续租与入库时校验范围修订、模式、域名边界与 IP 授权（范围授权网段 ∩ 平台 DNS 后续扫描策略）。全局上限：自动模块作业 8 个，DNS 与端口任务各 100 个。
+`domain-scope-scheduler` 每 5 秒运行（会话级 advisory lock 保证单实例）：撤销修订已变化的作业与任务 → 清理已删除范围的资产 → 应用新修订的种子与排除 → 回写已完成任务 → 按周期排队模块作业 → 为到期资产生成 DNS 解析任务（`dns_records`）→ 为授权网段内已解析资产生成端口扫描任务（`port_only`）。任务以范围所有者身份创建，`generation_strategy='domain_scope'`；`dns_scan_task_enabled` 在领取、续租与入库时校验范围修订、模式、域名边界与 IP 授权（范围授权网段 ∩ 平台 DNS 后续扫描策略）。全局上限由运行时命名空间 `domain_discovery` 管理（运行策略 → 域名发现全局限额，保留 30 个历史版本）：`enabled` 总开关、`max_active_runs`（1–64，默认 8）、`max_active_dns_tasks` / `max_active_port_tasks` / `max_active_enum_tasks`（1–1000，默认 100）、`tasks_per_tick`（1–100，默认 8）与 `shared_infrastructure`（追加的共享基础设施域名，≤1000）。调度器与模块作业每轮直接读取已发布文档，下一轮生效；文档无效时回退内置默认值。
 
 ### 权限
 

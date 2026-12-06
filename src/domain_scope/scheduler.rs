@@ -22,11 +22,7 @@ use uuid::Uuid;
 
 const DNS_PROFILE: &str = "dns_records";
 const PORT_PROFILE: &str = "port_only";
-const MAX_ACTIVE_RUNS: i64 = 8;
 const MAX_ACTIVE_JOBS_GLOBAL: i64 = 100;
-const MAX_DNS_TASKS: i64 = 100;
-const MAX_PORT_TASKS: i64 = 100;
-const TASKS_PER_TICK: i64 = 8;
 const RECONCILE_PER_TICK: i64 = 20;
 /// Assets handed to a task are not re-queued until reconciled or this expires.
 const PENDING_HOURS: i64 = 6;
@@ -68,10 +64,11 @@ async fn tick(pool: &Pool, es: &ElasticsearchService, paused: bool) -> Result<()
         admit_related_roots(pool, es).await?;
         mark_stale(pool, es).await?;
         super::notify::run(pool, es).await?;
-        if !paused {
-            schedule_jobs(pool).await?;
-            refill_dns(pool, es).await?;
-            refill_ports(pool, es).await?;
+        let limits = super::runtime::read(pool).await;
+        if !paused && limits.enabled {
+            schedule_jobs(pool, &limits).await?;
+            refill_dns(pool, es, &limits).await?;
+            refill_ports(pool, es, &limits).await?;
         }
         Ok::<_, Error>(())
     }
@@ -313,7 +310,10 @@ fn job_due(
     last.updated_at + ChronoDuration::seconds(i64::from(wait)) <= now
 }
 
-async fn schedule_jobs(pool: &Pool) -> Result<(), Error> {
+async fn schedule_jobs(
+    pool: &Pool,
+    limits: &super::runtime::DomainDiscoveryConfig,
+) -> Result<(), Error> {
     let mut client = pool.get().await?;
     let tx = client.transaction().await?;
     let admitted: bool = tx
@@ -331,8 +331,8 @@ async fn schedule_jobs(pool: &Pool) -> Result<(), Error> {
         )
         .await?;
     let total: i64 = active.get("total");
-    let mut capacity =
-        (MAX_ACTIVE_RUNS - active.get::<_, i64>("managed")).min(MAX_ACTIVE_JOBS_GLOBAL - total);
+    let mut capacity = (i64::from(limits.max_active_runs) - active.get::<_, i64>("managed"))
+        .min(MAX_ACTIVE_JOBS_GLOBAL - total);
     if capacity <= 0 {
         return Ok(tx.commit().await?);
     }
@@ -426,9 +426,15 @@ fn metadata(scope: &Scope, stage: &str) -> Value {
     json!({"domain_scope": {"scope_id": scope.id, "revision": scope.revision.to_string(), "stage": stage, "scope_name": scope.name}})
 }
 
-async fn refill_dns(pool: &Pool, es: &ElasticsearchService) -> Result<(), Error> {
+async fn refill_dns(
+    pool: &Pool,
+    es: &ElasticsearchService,
+    limits: &super::runtime::DomainDiscoveryConfig,
+) -> Result<(), Error> {
     let mut client = pool.get().await?;
-    let mut slots = (MAX_DNS_TASKS - active_task_count(&client, "dns").await?).min(TASKS_PER_TICK);
+    let mut slots = (i64::from(limits.max_active_dns_tasks)
+        - active_task_count(&client, "dns").await?)
+        .min(i64::from(limits.tasks_per_tick));
     if slots <= 0 {
         return Ok(());
     }
@@ -550,9 +556,15 @@ async fn skip_resolutions(
     Ok(())
 }
 
-async fn refill_ports(pool: &Pool, es: &ElasticsearchService) -> Result<(), Error> {
+async fn refill_ports(
+    pool: &Pool,
+    es: &ElasticsearchService,
+    limits: &super::runtime::DomainDiscoveryConfig,
+) -> Result<(), Error> {
     let mut client = pool.get().await?;
-    let mut slots = (MAX_PORT_TASKS - active_task_count(&client, "ip").await?).min(TASKS_PER_TICK);
+    let mut slots = (i64::from(limits.max_active_port_tasks)
+        - active_task_count(&client, "ip").await?)
+        .min(i64::from(limits.tasks_per_tick));
     if slots <= 0 {
         return Ok(());
     }
@@ -1138,8 +1150,8 @@ mod tests {
             assert!(!enabled(bad_dns).await && !enabled(bad_port).await);
 
             // Scheduling: one crt.sh job per suffix plus one job per scope-wide module, no duplicates.
-            schedule_jobs(&pool).await.unwrap();
-            schedule_jobs(&pool).await.unwrap();
+            schedule_jobs(&pool, &Default::default()).await.unwrap();
+            schedule_jobs(&pool, &Default::default()).await.unwrap();
             let jobs: Vec<(String, String)> = client
                 .query("SELECT module, seed FROM domain_discovery_job WHERE scope_id=$1 ORDER BY module, seed", &[&id])
                 .await

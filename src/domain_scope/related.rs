@@ -154,20 +154,7 @@ pub fn registrable_root(name: &str) -> Option<String> {
 /// Operator-maintained additions to the built-in shared-infrastructure list
 /// (`runtime_configuration` namespace `domain_discovery`, key `shared_infrastructure`).
 pub(crate) async fn global_shared_extra(pool: &Pool) -> Vec<String> {
-    let Ok(client) = pool.get().await else {
-        return Vec::new();
-    };
-    client
-        .query_opt(
-            "SELECT document->'shared_infrastructure' FROM runtime_configuration WHERE namespace='domain_discovery'",
-            &[],
-        )
-        .await
-        .ok()
-        .flatten()
-        .and_then(|row| row.get::<_, Option<Value>>(0))
-        .and_then(|value| serde_json::from_value::<Vec<String>>(value).ok())
-        .unwrap_or_default()
+    super::runtime::read(pool).await.shared_infrastructure
 }
 
 /// One observation linking an outside root to the scope.

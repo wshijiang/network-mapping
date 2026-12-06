@@ -24,7 +24,6 @@ const PROBES: u64 = 3;
 const RECORD_TYPES: [&str; 2] = ["A", "AAAA"];
 const MAX_TASKS_PER_RUN: usize = 100;
 /// Active enumeration tasks (pending or running) across all scopes.
-const MAX_ACTIVE_ENUM_TASKS: i64 = 100;
 const PERMUTATION_BASES: usize = 20_000;
 
 /// Why a run could not create its tasks. `Retry` reasons are transient.
@@ -314,6 +313,7 @@ async fn create_tasks(
     if tasks.is_empty() {
         return Ok(0);
     }
+    let max_enum_tasks = i64::from(super::runtime::read(pool).await.max_active_enum_tasks);
     let mut client = pool.get().await?;
     let resolvers: Option<Value> = client
         .query_one(
@@ -332,7 +332,7 @@ async fn create_tasks(
         )
         .await?
         .get(0);
-    if active + tasks.len() as i64 > MAX_ACTIVE_ENUM_TASKS {
+    if active + tasks.len() as i64 > max_enum_tasks {
         return Err(RunError::Retry("enum_queue_full"));
     }
     let base_plan = build_scan_plan("dns_enum").map_err(|_| RunError::Fail("plan_invalid"))?;

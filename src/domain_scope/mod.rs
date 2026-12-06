@@ -10,6 +10,7 @@ pub(crate) mod notify;
 pub(crate) mod query;
 pub(crate) mod related;
 mod routes;
+pub mod runtime;
 pub(crate) mod scheduler;
 mod store;
 
