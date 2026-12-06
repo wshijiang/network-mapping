@@ -53,6 +53,7 @@ pub(crate) fn convert(legacy: &AutomaticDomainConfig) -> Vec<(String, String, bo
                     local_inventory: schedule(false),
                     dns_graph: schedule(false),
                     tls_san: schedule(false),
+                    ..Default::default()
                 },
                 ..Default::default()
             };
@@ -79,6 +80,7 @@ pub(crate) fn convert(legacy: &AutomaticDomainConfig) -> Vec<(String, String, bo
                 local_inventory: schedule(true),
                 dns_graph: schedule(false),
                 tls_san: schedule(false),
+                ..Default::default()
             },
             ..Default::default()
         };

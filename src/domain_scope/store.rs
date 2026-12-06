@@ -113,6 +113,22 @@ pub(super) async fn list(pool: &Pool, viewer: &Viewer) -> Result<Vec<Row>> {
         .await?)
 }
 
+async fn ensure_wordlist(client: &impl GenericClient, config: &ScopeConfig) -> Result<()> {
+    if let Some(id) = config.active.wordlist_id {
+        let exists: bool = client
+            .query_one(
+                "SELECT EXISTS(SELECT 1 FROM discovery_wordlist WHERE id=$1)",
+                &[&id],
+            )
+            .await?
+            .get(0);
+        if !exists {
+            return Err(Error::bad("wordlist_not_found"));
+        }
+    }
+    Ok(())
+}
+
 fn validate(input: ScopeInput) -> Result<(String, bool, ScopeConfig)> {
     let name = input.name.trim().to_owned();
     if name.is_empty() || name.chars().count() > 128 {
@@ -150,9 +166,10 @@ pub(super) async fn create(
     let (name, enabled, config) = validate(input)?;
     let mut client = pool.get().await?;
     let tx = client.transaction().await?;
-    if config.mode.resolves() {
+    if config.mode.resolves() || config.active_enabled() {
         ensure_scan_authorized(&tx, viewer.user_id).await?;
     }
+    ensure_wordlist(&tx, &config).await?;
     let id = Uuid::now_v7();
     let row = tx
         .query_one(
@@ -199,7 +216,7 @@ pub(super) async fn update(
             "scope_revision_conflict",
         ));
     }
-    if config.mode.resolves() {
+    if config.mode.resolves() || config.active_enabled() {
         ensure_scan_authorized(&tx, owner).await?;
     }
     // Admitted related roots are system-managed (see `related`); a form edit
@@ -208,6 +225,7 @@ pub(super) async fn update(
         serde_json::from_value(current.get("config")).map_err(|_| Error::unavailable())?;
     config.included_roots = previous.included_roots;
     let config = config.normalize().map_err(Error::invalid)?;
+    ensure_wordlist(&tx, &config).await?;
     tx.execute(
         "UPDATE domain_scope SET name=$2, enabled=$3, config=$4, revision=revision+1, updated_at=NOW() WHERE id=$1",
         &[&id, &name, &enabled, &json!(config)],
@@ -262,6 +280,13 @@ pub(super) async fn delete(
     .await?;
     tx.commit().await?;
     Ok(())
+}
+
+pub(super) async fn ensure_scan_authorized_for(
+    client: &impl GenericClient,
+    owner: i32,
+) -> Result<()> {
+    ensure_scan_authorized(client, owner).await
 }
 
 async fn ensure_scan_authorized(client: &impl GenericClient, owner: i32) -> Result<()> {

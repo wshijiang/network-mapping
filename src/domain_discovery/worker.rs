@@ -114,6 +114,33 @@ pub(super) async fn process_one(
         }
         return Ok(true);
     }
+    if let Some((scope_id, _, _)) = &scope
+        && let Some(module) = module
+            .as_deref()
+            .filter(|module| crate::domain_scope::ACTIVE_MODULES.contains(module))
+    {
+        use crate::domain_scope::enumeration::RunError;
+        match crate::domain_scope::enumeration::run(pool, es, module, &seed, *scope_id).await {
+            Ok(summary) => {
+                let state = if summary["truncated"] == true {
+                    "partial"
+                } else {
+                    "succeeded"
+                };
+                pool.get().await?.execute(
+                    "UPDATE domain_discovery_job SET status=$3,summary=$4,last_error=NULL,claim_token=NULL,lease_until=NULL,updated_at=NOW() WHERE id=$1 AND claim_token=$2 AND status='running' AND lease_until>NOW() AND domain_scope_job_active(scope_id, scope_revision)",
+                    &[&id, &token, &state, &summary],
+                ).await?;
+            }
+            Err(RunError::Retry(reason)) => retry(pool, id, token, reason).await?,
+            Err(RunError::Fail(reason)) => fail(pool, id, token, reason).await?,
+            Err(RunError::Storage(error)) => {
+                tracing::warn!(event = "DomainEnumerationFailed", %error, module, "主动枚举任务生成稍后重试");
+                retry(pool, id, token, "enumeration_storage").await?;
+            }
+        }
+        return Ok(true);
+    }
     let scope_inventory = scope
         .as_ref()
         .filter(|_| module.as_deref() == Some(crate::domain_scope::MODULE_LOCAL_INVENTORY));

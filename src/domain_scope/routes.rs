@@ -578,6 +578,154 @@ async fn related_root_action(
     )
 }
 
+#[derive(Deserialize)]
+struct UploadQuery {
+    name: String,
+}
+
+async fn wordlists(pool: web::Data<Pool>, _user: UserBaseI) -> HttpResponse {
+    respond(
+        async {
+            let rows = pool
+                .get()
+                .await?
+                .query(
+                    "SELECT w.id, w.name, w.line_count, w.size_bytes, w.created_at, w.uploaded_by,
+                            u.username AS uploader,
+                            EXISTS(SELECT 1 FROM domain_scope s WHERE s.deleted_at IS NULL
+                                   AND s.config #>> '{active,wordlist_id}' = w.id::TEXT) AS in_use
+                     FROM discovery_wordlist w LEFT JOIN users u ON u.id = w.uploaded_by
+                     ORDER BY w.created_at DESC",
+                    &[],
+                )
+                .await?;
+            let builtin = super::enumeration::builtin_words();
+            let mut items = vec![json!({
+                "id": null, "name": "内置精简字典", "builtin": true, "line_count": builtin.len(),
+            })];
+            items.extend(rows.iter().map(|row| {
+                json!({
+                    "id": row.get::<_, Uuid>("id"), "name": row.get::<_, String>("name"),
+                    "builtin": false, "line_count": row.get::<_, i32>("line_count"),
+                    "size_bytes": row.get::<_, i64>("size_bytes"),
+                    "uploader": row.get::<_, Option<String>>("uploader"),
+                    "uploaded_by": row.get::<_, Option<i32>>("uploaded_by"),
+                    "in_use": row.get::<_, bool>("in_use"),
+                    "created_at": row.get::<_, chrono::DateTime<chrono::Utc>>("created_at"),
+                })
+            }));
+            Ok(json!({"items": items}))
+        }
+        .await,
+    )
+}
+
+async fn upload_wordlist(
+    req: HttpRequest,
+    pool: web::Data<Pool>,
+    user: UserBaseI,
+    query: web::Query<UploadQuery>,
+    body: web::Bytes,
+) -> HttpResponse {
+    let viewer = Viewer::from_request(&req, &user);
+    respond(
+        async {
+            if !viewer.can_manage {
+                return Err(Error::forbidden());
+            }
+            let name = query.name.trim().to_owned();
+            if name.is_empty() || name.chars().count() > 128 {
+                return Err(Error::bad("invalid_wordlist_name"));
+            }
+            let words = super::enumeration::parse_wordlist(&body).map_err(Error::invalid)?;
+            // Normalised content: the hash identifies the list, not its formatting.
+            let content = words.join("\n") + "\n";
+            let sha256 = {
+                use sha2::{Digest, Sha256};
+                format!("{:x}", Sha256::digest(content.as_bytes()))
+            };
+            let mut client = pool.get().await?;
+            let tx = client.transaction().await?;
+            super::store::ensure_scan_authorized_for(&tx, viewer.user_id).await?;
+            if let Some(row) = tx
+                .query_opt("SELECT id FROM discovery_wordlist WHERE sha256=$1", &[&sha256])
+                .await?
+            {
+                return Err(Error {
+                    status: StatusCode::CONFLICT,
+                    code: "wordlist_exists",
+                    message: Some(row.get::<_, Uuid>(0).to_string()),
+                });
+            }
+            let id = Uuid::now_v7();
+            tx.execute(
+                "INSERT INTO discovery_wordlist (id,name,sha256,line_count,size_bytes,content,uploaded_by)
+                 VALUES ($1,$2,$3,$4,$5,$6,$7)",
+                &[&id, &name, &sha256, &(words.len() as i32), &(content.len() as i64),
+                  &content.as_bytes(), &viewer.user_id],
+            )
+            .await?;
+            let mut event = crate::audit::AuditEvent::user("configuration", "discovery_wordlist.upload", "success", &user)
+                .resource("discovery_wordlist", id.to_string());
+            event.metadata = json!({"name": name, "lines": words.len()});
+            crate::audit::write(&tx, &AuditContext::from_request(&req), &event).await?;
+            tx.commit().await?;
+            Ok(json!({"id": id, "name": name, "line_count": words.len()}))
+        }
+        .await,
+    )
+}
+
+async fn delete_wordlist(
+    req: HttpRequest,
+    pool: web::Data<Pool>,
+    user: UserBaseI,
+    id: web::Path<Uuid>,
+) -> HttpResponse {
+    let viewer = Viewer::from_request(&req, &user);
+    respond(
+        async {
+            let mut client = pool.get().await?;
+            let tx = client.transaction().await?;
+            let row = tx
+                .query_opt(
+                    "SELECT uploaded_by, name FROM discovery_wordlist WHERE id=$1 FOR UPDATE",
+                    &[&*id],
+                )
+                .await?
+                .ok_or(Error::status(StatusCode::NOT_FOUND, "wordlist_not_found"))?;
+            if !(viewer.admin || row.get::<_, Option<i32>>("uploaded_by") == Some(viewer.user_id)) {
+                return Err(Error::forbidden());
+            }
+            let in_use: bool = tx
+                .query_one(
+                    "SELECT EXISTS(SELECT 1 FROM domain_scope WHERE deleted_at IS NULL
+                                   AND config #>> '{active,wordlist_id}' = $1::UUID::TEXT)",
+                    &[&*id],
+                )
+                .await?
+                .get(0);
+            if in_use {
+                return Err(Error::status(StatusCode::CONFLICT, "wordlist_in_use"));
+            }
+            tx.execute("DELETE FROM discovery_wordlist WHERE id=$1", &[&*id])
+                .await?;
+            let mut event = crate::audit::AuditEvent::user(
+                "configuration",
+                "discovery_wordlist.delete",
+                "success",
+                &user,
+            )
+            .resource("discovery_wordlist", id.to_string());
+            event.metadata = json!({"name": row.get::<_, String>("name")});
+            crate::audit::write(&tx, &AuditContext::from_request(&req), &event).await?;
+            tx.commit().await?;
+            Ok(json!({"deleted": true}))
+        }
+        .await,
+    )
+}
+
 pub fn configure(cfg: &mut web::ServiceConfig) {
     cfg.route("/api/domain-scopes", web::get().to(list))
         .route("/api/domain-scopes", web::post().to(create))
@@ -595,6 +743,18 @@ pub fn configure(cfg: &mut web::ServiceConfig) {
         .route(
             "/api/domain-scopes/{id}/assets/resolve",
             web::post().to(resolve),
+        )
+        .route("/api/discovery-wordlists", web::get().to(wordlists))
+        .service(
+            web::resource("/api/discovery-wordlists")
+                .app_data(web::PayloadConfig::new(
+                    super::enumeration::MAX_WORDLIST_BYTES,
+                ))
+                .route(web::post().to(upload_wordlist)),
+        )
+        .route(
+            "/api/discovery-wordlists/{id}",
+            web::delete().to(delete_wordlist),
         )
         .route(
             "/api/domain-scopes/{id}/related-roots",

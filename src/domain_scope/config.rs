@@ -54,13 +54,58 @@ impl Default for ModuleSchedule {
     }
 }
 
-#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct Modules {
     pub ct_crtsh: ModuleSchedule,
     pub local_inventory: ModuleSchedule,
     pub dns_graph: ModuleSchedule,
     pub tls_san: ModuleSchedule,
+    /// Active modules stay off until the scope owner confirms authorization.
+    pub bruteforce: ModuleSchedule,
+    pub permutation: ModuleSchedule,
+}
+
+impl Default for Modules {
+    fn default() -> Self {
+        let active = ModuleSchedule {
+            enabled: false,
+            interval_seconds: 604_800,
+        };
+        Self {
+            ct_crtsh: ModuleSchedule::default(),
+            local_inventory: ModuleSchedule::default(),
+            dns_graph: ModuleSchedule::default(),
+            tls_san: ModuleSchedule::default(),
+            bruteforce: active.clone(),
+            permutation: active,
+        }
+    }
+}
+
+/// Settings shared by the active enumeration modules (plan §5, §9).
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct ActiveEnumeration {
+    /// Written confirmation that the scope owner may actively query these domains.
+    pub authorized: bool,
+    /// `None` = the built-in small wordlist.
+    pub wordlist_id: Option<uuid::Uuid>,
+    /// Queries per second per scanner task.
+    pub qps: u32,
+    /// Query budget per module run (and per suffix).
+    pub max_queries_per_run: u64,
+}
+
+impl Default for ActiveEnumeration {
+    fn default() -> Self {
+        Self {
+            authorized: false,
+            wordlist_id: None,
+            qps: 100,
+            max_queries_per_run: 200_000,
+        }
+    }
 }
 
 impl Modules {
@@ -70,6 +115,8 @@ impl Modules {
             super::MODULE_LOCAL_INVENTORY => Some(&self.local_inventory),
             super::MODULE_DNS_GRAPH => Some(&self.dns_graph),
             super::MODULE_TLS_SAN => Some(&self.tls_san),
+            super::MODULE_BRUTEFORCE => Some(&self.bruteforce),
+            super::MODULE_PERMUTATION => Some(&self.permutation),
             _ => None,
         }
     }
@@ -122,6 +169,7 @@ pub struct ScopeConfig {
     pub root_inclusion: RootInclusion,
     pub max_auto_roots_per_day: u32,
     pub budget: Budget,
+    pub active: ActiveEnumeration,
 }
 
 impl Default for ScopeConfig {
@@ -142,6 +190,7 @@ impl Default for ScopeConfig {
             root_inclusion: RootInclusion::Auto,
             max_auto_roots_per_day: DEFAULT_AUTO_ROOTS_PER_DAY,
             budget: Budget::default(),
+            active: ActiveEnumeration::default(),
         }
     }
 }
@@ -220,10 +269,23 @@ impl ScopeConfig {
             ("本地资产库", &self.modules.local_inventory),
             ("DNS 关系图", &self.modules.dns_graph),
             ("证书 SAN", &self.modules.tls_san),
+            ("字典爆破", &self.modules.bruteforce),
+            ("变异组合", &self.modules.permutation),
         ] {
             if !in_range(schedule.interval_seconds, 300, 2_592_000) {
                 return Err(format!("{name}模块的运行周期须为 300～2592000 秒"));
             }
+        }
+        if !in_range(self.active.qps, 1, 1_000)
+            || !in_range(self.active.max_queries_per_run, 1, 1_000_000)
+        {
+            return Err("主动枚举限速须为 1～1000 QPS，单次查询预算须为 1～1000000".into());
+        }
+        if self.active_enabled() && !self.active.authorized {
+            return Err("启用主动枚举模块前必须确认已获得对这些域名的书面授权".into());
+        }
+        if self.active_enabled() && self.domains.is_empty() && self.included_roots.is_empty() {
+            return Err("主动枚举需要至少一个根域".into());
         }
         if !in_range(self.max_auto_roots_per_day, 1, MAX_AUTO_ROOTS_PER_DAY) {
             return Err(format!(
@@ -250,6 +312,11 @@ impl ScopeConfig {
             .filter(|suffix| within(name, suffix))
             .max_by_key(|suffix| suffix.len())
             .map(String::as_str)
+    }
+
+    /// Whether any active (querying) module is switched on.
+    pub fn active_enabled(&self) -> bool {
+        self.modules.bruteforce.enabled || self.modules.permutation.enabled
     }
 
     pub fn excluded(&self, name: &str) -> bool {

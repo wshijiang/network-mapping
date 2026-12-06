@@ -370,10 +370,11 @@ async fn schedule_jobs(pool: &Pool) -> Result<(), Error> {
 }
 
 async fn active_task_count(client: &impl GenericClient, kind: &str) -> Result<i64, Error> {
+    // Active enumeration tasks have their own cap (see `enumeration`).
     Ok(client
         .query_one(
             "SELECT COUNT(*) FROM scan_task WHERE generation_strategy = $1 AND task_kind = $2
-               AND task_status IN ('pending','running')",
+               AND scan_profile <> 'dns_enum' AND task_status IN ('pending','running')",
             &[&TASK_STRATEGY, &kind],
         )
         .await?
@@ -756,7 +757,8 @@ async fn reconcile(pool: &Pool, es: &ElasticsearchService) -> Result<(), Error> 
     let client = pool.get().await?;
     let rows = client
         .query(
-            "SELECT st.task_id, st.scope_id, st.stage, st.domains, t.task_status, t.task_create_time, s.config
+            "SELECT st.task_id, st.scope_id, st.stage, st.domains, st.module, st.depth, t.task_id AS public_task_id,
+                    t.task_status, t.task_create_time, s.config, s.owner_id
              FROM domain_scope_task st JOIN scan_task t ON t.id = st.task_id
              JOIN domain_scope s ON s.id = st.scope_id
              WHERE st.reconciled_at IS NULL AND t.task_status NOT IN ('pending','running')
@@ -772,7 +774,11 @@ async fn reconcile(pool: &Pool, es: &ElasticsearchService) -> Result<(), Error> 
         let config: ScopeConfig = serde_json::from_value(row.get("config"))?;
         let now = Utc::now();
         let retry = now + ChronoDuration::seconds(i64::from(config.budget.retry_seconds));
-        if row.get::<_, &str>("stage") == "dns" {
+        if row.get::<_, &str>("stage") == "enum" {
+            if completed {
+                reconcile_enumeration(pool, es, &row, &config).await?;
+            }
+        } else if row.get::<_, &str>("stage") == "dns" {
             let view = if config.resolver_id.is_empty() {
                 "system"
             } else {
@@ -811,6 +817,59 @@ async fn reconcile(pool: &Pool, es: &ElasticsearchService) -> Result<(), Error> 
                 &[&task],
             )
             .await?;
+    }
+    Ok(())
+}
+
+/// Turns the hits of a finished enumeration task into assets and, since the
+/// scanner already resolved them, into resolved assets.
+async fn reconcile_enumeration(
+    pool: &Pool,
+    es: &ElasticsearchService,
+    row: &tokio_postgres::Row,
+    config: &ScopeConfig,
+) -> Result<(), Error> {
+    let scope: Uuid = row.get("scope_id");
+    let owner: i32 = row.get("owner_id");
+    let module: String = row
+        .get::<_, Option<String>>("module")
+        .unwrap_or_else(|| super::MODULE_BRUTEFORCE.to_owned());
+    let depth = row.get::<_, i16>("depth").clamp(0, 5) as u8;
+    let view = if config.resolver_id.is_empty() {
+        "system"
+    } else {
+        config.resolver_id.as_str()
+    };
+    let records = es
+        .task_domain_records(row.get("public_task_id"), view)
+        .await?;
+    let found: BTreeSet<String> = records
+        .iter()
+        .filter_map(|record| record["domain"].as_str().map(str::to_owned))
+        .collect();
+    let assets = super::modules::to_assets(config, found, &module, depth, false);
+    let assets = super::modules::drop_globally_excluded(pool, assets).await?;
+    let outcome = es.upsert_domain_assets(scope, owner, &assets).await?;
+    let names: Vec<String> = assets
+        .iter()
+        .filter(|asset| !asset.excluded)
+        .map(|asset| asset.domain.clone())
+        .collect();
+    let items = resolutions(config, &names, &records);
+    let next = Utc::now() + ChronoDuration::seconds(i64::from(config.budget.dns_refresh_seconds));
+    es.reconcile_domain_resolutions(scope, &items, true, next)
+        .await?;
+    if !outcome.created.is_empty() {
+        let mut client = pool.get().await?;
+        let tx = client.transaction().await?;
+        system_audit(
+            &tx,
+            "domain_scope.enum_hits",
+            &scope.to_string(),
+            json!({"module": module, "hits": assets.len(), "new_domains": outcome.created.len()}),
+        )
+        .await?;
+        tx.commit().await?;
     }
     Ok(())
 }

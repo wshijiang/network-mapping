@@ -31,11 +31,17 @@ CREATE INDEX IF NOT EXISTS domain_discovery_scope_idx
 CREATE TABLE IF NOT EXISTS domain_scope_task (
     task_id INTEGER PRIMARY KEY REFERENCES scan_task(id) ON DELETE CASCADE,
     scope_id UUID NOT NULL REFERENCES domain_scope(id) ON DELETE CASCADE,
-    stage TEXT NOT NULL CHECK (stage IN ('dns', 'port')),
+    stage TEXT NOT NULL CHECK (stage IN ('dns', 'port', 'enum')),
     domains TEXT[] NOT NULL DEFAULT '{}',
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     reconciled_at TIMESTAMPTZ
 );
+-- Active enumeration tasks (P2): the producing module and the depth of what they find.
+ALTER TABLE domain_scope_task ADD COLUMN IF NOT EXISTS module TEXT;
+ALTER TABLE domain_scope_task ADD COLUMN IF NOT EXISTS depth SMALLINT NOT NULL DEFAULT 0;
+ALTER TABLE domain_scope_task DROP CONSTRAINT IF EXISTS domain_scope_task_stage_check;
+ALTER TABLE domain_scope_task ADD CONSTRAINT domain_scope_task_stage_check
+    CHECK (stage IN ('dns', 'port', 'enum'));
 CREATE INDEX IF NOT EXISTS domain_scope_task_pending_idx
     ON domain_scope_task (created_at) WHERE reconciled_at IS NULL;
 CREATE INDEX IF NOT EXISTS domain_scope_task_scope_idx ON domain_scope_task (scope_id, stage);
@@ -83,7 +89,13 @@ LANGUAGE SQL STABLE AS $$
            AND u.disabled_at IS NULL AND u.deleted_at IS NULL
            AND s.revision::TEXT = task.generation_metadata #>> '{domain_scope,revision}'
            AND CASE WHEN task.task_kind = 'dns' THEN
-               s.config->>'mode' IN ('resolve', 'scan')
+               (s.config->>'mode' IN ('resolve', 'scan')
+                OR (task.generation_metadata #>> '{domain_scope,stage}' = 'enum'
+                    AND task.scan_profile = 'dns_enum'
+                    AND s.config->>'mode' <> 'paused'
+                    AND COALESCE(s.config #>> '{active,authorized}', 'false') = 'true'
+                    AND (COALESCE(s.config #>> '{modules,bruteforce,enabled}', 'false') = 'true'
+                         OR COALESCE(s.config #>> '{modules,permutation,enabled}', 'false') = 'true')))
                AND cardinality(task.dns_targets) > 0
                AND NOT EXISTS (
                    SELECT 1 FROM unnest(task.dns_targets) d WHERE NOT domain_scope_name_allowed(s.config, d)
@@ -211,3 +223,16 @@ BEGIN
         trigger_name, 'domain_scopes', 'scope_id', '');
 END;
 $$;
+
+-- P2: user-uploaded wordlists for active enumeration (content kept inline; the
+-- small built-in list ships in the binary and has no row).
+CREATE TABLE IF NOT EXISTS discovery_wordlist (
+    id UUID PRIMARY KEY,
+    name TEXT NOT NULL CHECK (char_length(name) BETWEEN 1 AND 128),
+    sha256 TEXT NOT NULL UNIQUE,
+    line_count INTEGER NOT NULL,
+    size_bytes BIGINT NOT NULL,
+    content BYTEA NOT NULL,
+    uploaded_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);

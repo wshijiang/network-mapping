@@ -737,6 +737,49 @@ impl ElasticsearchService {
         Ok((names, false))
     }
 
+    /// A/AAAA/CNAME records last written by one scanner task — the hits of an
+    /// enumeration task, whose names are unknown to the server beforehand.
+    pub(crate) async fn task_domain_records(
+        &self,
+        task_public_id: &str,
+        view: &str,
+    ) -> Result<Vec<Value>, String> {
+        let mut records = Vec::new();
+        let mut after: Option<Value> = None;
+        loop {
+            let mut body = json!({
+                "size": 5000, "track_total_hits": false,
+                "_source": ["domain", "record_type", "ip", "target_domain"],
+                "query": {"bool": {"filter": [
+                    {"term": {"tenant_id": "default"}}, {"term": {"state": "active"}},
+                    {"term": {"dns_view_id": view}}, {"term": {"last_task_id": task_public_id}},
+                    {"terms": {"record_type": ["A", "AAAA", "CNAME"]}}
+                ]}},
+                "sort": [{"domain": "asc"}, {"record_type": "asc"}, {"value": "asc"}]
+            });
+            if let Some(after) = after.take() {
+                body["search_after"] = after;
+            }
+            let result = self
+                .send_json_request(
+                    ElasticsearchOperation::DomainFilter,
+                    Method::POST,
+                    &format!("/{}/_search", self.inner.config.dns_record_index),
+                    |request| request.json(&body),
+                )
+                .await?;
+            validate_scan_search_response(&result)?;
+            let page: Vec<Value> = hits(&result).cloned().collect();
+            let full = page.len() == 5000;
+            after = page.last().and_then(|hit| hit.get("sort").cloned());
+            records.extend(page.into_iter().map(|mut hit| hit["_source"].take()));
+            if !full || records.len() >= 500_000 {
+                break;
+            }
+        }
+        Ok(records)
+    }
+
     /// Current A/AAAA/CNAME records for `domains` seen at or after `since_ms`.
     pub(crate) async fn current_domain_records(
         &self,
@@ -1183,6 +1226,37 @@ mod tests {
                     .await
                     .unwrap();
             }
+            // Enumeration hits are found by the task that wrote them.
+            for (i, domain, ip) in [
+                (10, "hit-a.example.com", "203.0.113.20"),
+                (11, "hit-b.example.com", "203.0.113.21"),
+            ] {
+                let doc = json!({"tenant_id": "default", "dns_view_id": "system", "domain": domain,
+                    "record_type": "A", "value": ip, "ip": ip, "state": "active",
+                    "last_seen_ms": now_ms, "last_task_id": if i == 10 { "task-1" } else { "task-2" }});
+                service
+                    .send_json_request(
+                        ElasticsearchOperation::BulkWrite,
+                        Method::PUT,
+                        &format!("/{record_index}/_doc/{i}?refresh=true"),
+                        |r| r.json(&doc),
+                    )
+                    .await
+                    .unwrap();
+            }
+            let hits = service
+                .task_domain_records("task-1", "system")
+                .await
+                .unwrap();
+            assert_eq!(hits.len(), 1);
+            assert_eq!(hits[0]["domain"], "hit-a.example.com");
+            assert!(
+                service
+                    .task_domain_records("task-9", "system")
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
             let config = crate::domain_scope::ScopeConfig {
                 domains: ["example.com".into()].into(),
                 authorized_cidrs: vec!["203.0.113.0/24".parse().unwrap()],
