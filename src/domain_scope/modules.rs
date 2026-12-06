@@ -4,7 +4,7 @@
 use super::config::{ScopeConfig, within};
 use super::{
     AssetUpsert, MODULE_BRUTEFORCE, MODULE_CT_CRTSH, MODULE_DNS_GRAPH, MODULE_LOCAL_INVENTORY,
-    MODULE_PERMUTATION, MODULE_TLS_SAN,
+    MODULE_PERMUTATION, MODULE_TLS_SAN, MODULE_WEB_HARVEST,
 };
 use crate::elasticsearch::ElasticsearchService;
 use deadpool_postgres::Pool;
@@ -21,7 +21,11 @@ const SUFFIX_CHUNK: usize = 64;
 pub fn seeds(config: &ScopeConfig, module: &str) -> Vec<String> {
     match module {
         MODULE_CT_CRTSH | MODULE_BRUTEFORCE => config.suffixes.iter().cloned().collect(),
-        MODULE_LOCAL_INVENTORY | MODULE_DNS_GRAPH | MODULE_TLS_SAN | MODULE_PERMUTATION => {
+        MODULE_LOCAL_INVENTORY
+        | MODULE_DNS_GRAPH
+        | MODULE_TLS_SAN
+        | MODULE_WEB_HARVEST
+        | MODULE_PERMUTATION => {
             vec![SCOPE_SEED.to_owned()]
         }
         _ => Vec::new(),
@@ -34,7 +38,9 @@ pub fn applicable(config: &ScopeConfig, module: &str, seed: &str) -> bool {
         MODULE_LOCAL_INVENTORY => {
             seed != SCOPE_SEED || !(config.suffixes.is_empty() && config.networks.is_empty())
         }
-        MODULE_TLS_SAN => !(config.authorized_cidrs.is_empty() && config.networks.is_empty()),
+        MODULE_TLS_SAN | MODULE_WEB_HARVEST => {
+            !(config.authorized_cidrs.is_empty() && config.networks.is_empty())
+        }
         MODULE_DNS_GRAPH => config.budget.max_depth > 0,
         MODULE_BRUTEFORCE | MODULE_PERMUTATION => {
             config.active.authorized && config.mode != super::config::Mode::Paused

@@ -5,7 +5,7 @@
 //! server-side and never contact a target.
 use super::config::ScopeConfig;
 use super::related::{Relation, registrable_root, shared_infrastructure};
-use super::{AssetUpsert, MODULE_DNS_GRAPH, MODULE_TLS_SAN};
+use super::{AssetUpsert, MODULE_DNS_GRAPH, MODULE_TLS_SAN, MODULE_WEB_HARVEST};
 use crate::dns::canonical_scan_domain;
 use crate::elasticsearch::ElasticsearchService;
 use deadpool_postgres::Pool;
@@ -16,6 +16,11 @@ use uuid::Uuid;
 
 const ORIGIN_PAGE: usize = 500;
 const MAX_RELATIONS_PER_RUN: usize = 20_000;
+const BODY_PAGE: usize = 100;
+/// Stored bodies read per run.
+const MAX_BODIES_PER_RUN: usize = 20_000;
+/// An outside root is only reported when this many distinct endpoints link to it.
+const MIN_LINKING_ENDPOINTS: usize = 2;
 
 #[derive(Debug, Default)]
 pub(crate) struct Output {
@@ -316,6 +321,97 @@ pub(crate) async fn tls_san(
     Ok(output)
 }
 
+/// Hostnames that a page links to (`http(s)://host`, `//host`), lowercased.
+pub(crate) fn body_hostnames(body: &str) -> BTreeSet<String> {
+    static URL: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let url = URL.get_or_init(|| {
+        regex::Regex::new(
+            r"(?i)(?:https?:)?//((?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z][a-z0-9-]{0,61}[a-z0-9])",
+        )
+        .expect("static regex")
+    });
+    url.captures_iter(body)
+        .filter_map(|capture| clean(&capture[1]))
+        .collect()
+}
+
+/// `web_harvest`: host names that stored pages of endpoints inside the scope's
+/// networks link to. In-scope names become assets; outside roots are only
+/// weak relations (a link proves nothing about ownership) and need several
+/// linking endpoints before they are recorded.
+pub(crate) async fn web_harvest(
+    es: &ElasticsearchService,
+    config: &ScopeConfig,
+    shared: &[String],
+) -> Result<Output, String> {
+    let mut output = Output::default();
+    if config.budget.max_depth == 0 {
+        return Ok(output);
+    }
+    let networks: Vec<String> = config
+        .authorized_cidrs
+        .iter()
+        .chain(config.networks.iter())
+        .map(ToString::to_string)
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let mut assets: BTreeMap<String, AssetUpsert> = BTreeMap::new();
+    let mut linking: BTreeMap<String, (BTreeSet<String>, String)> = BTreeMap::new();
+    let mut after: Option<String> = None;
+    loop {
+        let page = es
+            .http_bodies_in_networks(&networks, after.as_deref(), BODY_PAGE)
+            .await?;
+        let full = page.len() == BODY_PAGE;
+        for (key, _, body) in &page {
+            output.scanned += 1;
+            for name in body_hostnames(body) {
+                if let Some(suffix) = config.matching_suffix(&name) {
+                    assets.entry(name.clone()).or_insert_with(|| AssetUpsert {
+                        suffix: suffix.to_owned(),
+                        source: MODULE_WEB_HARVEST.to_owned(),
+                        depth: 1,
+                        excluded: config.excluded(&name),
+                        domain: name,
+                    });
+                } else if let Some(root) = registrable_root(&name)
+                    && !shared_infrastructure(&root, shared)
+                    && !config.excluded(&root)
+                {
+                    let entry = linking
+                        .entry(root)
+                        .or_insert_with(|| (BTreeSet::new(), name.clone()));
+                    entry.0.insert(key.clone());
+                }
+            }
+        }
+        after = page.last().map(|(key, _, _)| key.clone());
+        if output.scanned >= MAX_BODIES_PER_RUN {
+            output.truncated = full;
+            break;
+        }
+        if !full {
+            break;
+        }
+    }
+    output.relations = linking
+        .into_iter()
+        .filter(|(_, (endpoints, _))| endpoints.len() >= MIN_LINKING_ENDPOINTS)
+        .take(MAX_RELATIONS_PER_RUN)
+        .map(|(root, (_, sample))| Relation {
+            root,
+            module: MODULE_WEB_HARVEST.to_owned(),
+            relation: "link".into(),
+            strong: false,
+            sample,
+            depth: 1,
+        })
+        .collect();
+    output.assets = assets.into_values().collect();
+    Ok(output)
+}
+
 /// Upgrades pending roots whose own names already resolve into the scope's
 /// networks (plan §6.5 "A/AAAA 落在授权网段"). Returns strong relations.
 pub(crate) async fn network_relations(
@@ -390,6 +486,7 @@ pub(crate) async fn run(
     let output = match module {
         MODULE_DNS_GRAPH => dns_graph(es, config, scope, limit, shared).await?,
         MODULE_TLS_SAN => tls_san(es, config, limit, shared).await?,
+        MODULE_WEB_HARVEST => web_harvest(es, config, shared).await?,
         _ => return Err(format!("unknown feedback module {module}")),
     };
     let mut relations = output.relations;
@@ -438,6 +535,19 @@ mod tests {
         }
         .normalize()
         .unwrap()
+    }
+
+    #[test]
+    fn page_links_yield_normalized_hostnames() {
+        let body = r#"<a href="https://App.Example.com/login">x</a>
+            <script src="//cdn.Vendor.net/lib.js"></script> http://203.0.113.9/x
+            <img src='http://assets.example.com:8443/a.png'> mailto:a@mail.example.com
+            https://localhost/ https://intranet/ https://a..b.com/ //x.y-.com"#;
+        assert_eq!(
+            body_hostnames(body).into_iter().collect::<Vec<_>>(),
+            vec!["app.example.com", "assets.example.com", "cdn.vendor.net"]
+        );
+        assert!(body_hostnames("no links here, example.com alone").is_empty());
     }
 
     #[test]

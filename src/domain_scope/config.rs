@@ -61,6 +61,7 @@ pub struct Modules {
     pub local_inventory: ModuleSchedule,
     pub dns_graph: ModuleSchedule,
     pub tls_san: ModuleSchedule,
+    pub web_harvest: ModuleSchedule,
     /// Active modules stay off until the scope owner confirms authorization.
     pub bruteforce: ModuleSchedule,
     pub permutation: ModuleSchedule,
@@ -77,6 +78,7 @@ impl Default for Modules {
             local_inventory: ModuleSchedule::default(),
             dns_graph: ModuleSchedule::default(),
             tls_san: ModuleSchedule::default(),
+            web_harvest: ModuleSchedule::default(),
             bruteforce: active.clone(),
             permutation: active,
         }
@@ -115,6 +117,7 @@ impl Modules {
             super::MODULE_LOCAL_INVENTORY => Some(&self.local_inventory),
             super::MODULE_DNS_GRAPH => Some(&self.dns_graph),
             super::MODULE_TLS_SAN => Some(&self.tls_san),
+            super::MODULE_WEB_HARVEST => Some(&self.web_harvest),
             super::MODULE_BRUTEFORCE => Some(&self.bruteforce),
             super::MODULE_PERMUTATION => Some(&self.permutation),
             _ => None,
@@ -272,6 +275,7 @@ impl ScopeConfig {
             ("本地资产库", &self.modules.local_inventory),
             ("DNS 关系图", &self.modules.dns_graph),
             ("证书 SAN", &self.modules.tls_san),
+            ("网页链接", &self.modules.web_harvest),
             ("字典爆破", &self.modules.bruteforce),
             ("变异组合", &self.modules.permutation),
         ] {

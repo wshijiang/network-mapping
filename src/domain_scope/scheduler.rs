@@ -1176,6 +1176,10 @@ mod tests {
                         "tls_san".to_owned(),
                         crate::domain_scope::modules::SCOPE_SEED.to_owned()
                     ),
+                    (
+                        "web_harvest".to_owned(),
+                        crate::domain_scope::modules::SCOPE_SEED.to_owned()
+                    ),
                 ]
             );
 
@@ -1203,7 +1207,7 @@ mod tests {
                 .await
                 .unwrap()
                 .get(0);
-            assert_eq!(cancelled, 5);
+            assert_eq!(cancelled, 6);
             let statuses: Vec<String> = client
                 .query(
                     "SELECT task_status FROM scan_task WHERE id = ANY($1) ORDER BY id",

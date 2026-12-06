@@ -26,20 +26,22 @@ pub const MODULE_CT_CRTSH: &str = "ct_crtsh";
 pub const MODULE_LOCAL_INVENTORY: &str = "local_inventory";
 pub const MODULE_DNS_GRAPH: &str = "dns_graph";
 pub const MODULE_TLS_SAN: &str = "tls_san";
+pub const MODULE_WEB_HARVEST: &str = "web_harvest";
 pub const MODULE_BRUTEFORCE: &str = "bruteforce";
 pub const MODULE_PERMUTATION: &str = "permutation";
-pub const MODULES: [&str; 6] = [
+pub const MODULES: [&str; 7] = [
     MODULE_CT_CRTSH,
     MODULE_LOCAL_INVENTORY,
     MODULE_DNS_GRAPH,
     MODULE_TLS_SAN,
+    MODULE_WEB_HARVEST,
     MODULE_BRUTEFORCE,
     MODULE_PERMUTATION,
 ];
 /// Modules that query the targets' DNS through a scanner and so need authorization.
 pub const ACTIVE_MODULES: [&str; 2] = [MODULE_BRUTEFORCE, MODULE_PERMUTATION];
 /// Server-side modules that read local data instead of fetching a CT snapshot.
-pub const FEEDBACK_MODULES: [&str; 2] = [MODULE_DNS_GRAPH, MODULE_TLS_SAN];
+pub const FEEDBACK_MODULES: [&str; 3] = [MODULE_DNS_GRAPH, MODULE_TLS_SAN, MODULE_WEB_HARVEST];
 pub const SOURCE_RELATED_ROOT: &str = "related_root";
 pub const SOURCE_SEED: &str = "seed";
 pub const SOURCE_MANUAL: &str = "manual";

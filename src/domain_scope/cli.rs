@@ -22,7 +22,7 @@ pub enum DomainScopeCommand {
     /// 排队立即运行（由运行中的服务器执行）；默认运行已启用的模块
     Run {
         id: Uuid,
-        /// 限定模块（可重复）：ct_crtsh、local_inventory、dns_graph、tls_san、bruteforce、permutation
+        /// 限定模块（可重复）：ct_crtsh、local_inventory、dns_graph、tls_san、web_harvest、bruteforce、permutation
         #[arg(long = "module", value_name = "ID")]
         modules: Vec<String>,
     },

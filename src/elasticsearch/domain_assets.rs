@@ -410,6 +410,50 @@ impl ElasticsearchService {
         .await
     }
 
+    /// One page of stored HTTP bodies `(endpoint_key, ip, body)` of current
+    /// endpoints inside `networks`, ordered by `endpoint_key`; `after` is the
+    /// last key of the previous page.
+    pub(crate) async fn http_bodies_in_networks(
+        &self,
+        networks: &[String],
+        after: Option<&str>,
+        size: usize,
+    ) -> Result<Vec<(String, String, String)>, String> {
+        if networks.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut body = json!({
+            "size": size, "track_total_hits": false,
+            "query": {"bool": {"filter": [
+                {"term": {"scope_type": "global"}}, {"term": {"scope_id": 0}},
+                {"exists": {"field": "http_body"}},
+                {"bool": {"should": networks.iter().map(|net| json!({"term": {"ip": net}})).collect::<Vec<_>>(),
+                          "minimum_should_match": 1}}
+            ]}},
+            "sort": [{"endpoint_key": "asc"}], "_source": ["ip", "http_body", "endpoint_key"]
+        });
+        if let Some(after) = after {
+            body["search_after"] = json!([after]);
+        }
+        let result = self
+            .scan_query(ScanQueryIndex::CurrentEndpoints, &body)
+            .await?;
+        Ok(result
+            .pointer("/hits/hits")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|hit| {
+                let source = &hit["_source"];
+                Some((
+                    source["endpoint_key"].as_str()?.to_owned(),
+                    source["ip"].as_str().unwrap_or_default().to_owned(),
+                    source["http_body"].as_str()?.to_owned(),
+                ))
+            })
+            .collect())
+    }
+
     /// Domains first seen in `(since, until]` and domains that stopped
     /// resolving in the window after having resolved before, each as
     /// `(total, newest `sample` domains)`; drives change notifications.
@@ -1473,6 +1517,104 @@ mod tests {
                 roots,
                 vec![("partner.net", true)],
                 "shared infrastructure and IP literals never become related roots"
+            );
+        };
+        let result =
+            futures_util::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(outcome)).await;
+        let _ = service
+            .send_json_request(
+                ElasticsearchOperation::IndexAdmin,
+                Method::DELETE,
+                &format!("/{endpoint_index}"),
+                |r| r,
+            )
+            .await;
+        if let Err(panic) = result {
+            std::panic::resume_unwind(panic);
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires STORAGE_TEST_CONFIG_PATH and creates isolated local ES resources"]
+    async fn live_web_harvest_reads_bodies_of_endpoints_in_networks() {
+        use crate::domain_scope::feedback;
+        let config_path = std::env::var("STORAGE_TEST_CONFIG_PATH").expect("test config path");
+        let mut config = crate::config::Config::from_file(config_path).elasticsearch;
+        config.current_endpoint_index = format!("nm-test-endpoints-{}", Uuid::new_v4().simple());
+        let endpoint_index = config.current_endpoint_index.clone();
+        let service = ElasticsearchService::new(config).unwrap();
+        service.open_api_test_ready();
+        let outcome = async {
+            service
+                .ensure_named_index(
+                    &endpoint_index,
+                    &super::super::scan_endpoint_index_definition(0),
+                )
+                .await
+                .unwrap();
+            let endpoints = [
+                (
+                    "203.0.113.5",
+                    "global",
+                    "<a href=\"https://app.example.com/\">a</a> <a href=\"https://partner.net/\">p</a> https://one-off.org/",
+                ),
+                (
+                    "203.0.113.6",
+                    "global",
+                    "https://partner.net/x https://cdn-shared.net/lib.js",
+                ),
+                ("198.51.100.9", "global", "https://outside.example.com/"),
+                ("203.0.113.7", "user", "https://private-scope.example.com/"),
+            ];
+            for (i, (ip, scope_type, body)) in endpoints.iter().enumerate() {
+                let doc = json!({"scope_type": scope_type, "scope_id": 0, "endpoint_key": format!("{ip}:80"),
+                    "ip": ip, "port": 80, "http_body": body, "last_seen": Utc::now()});
+                service
+                    .send_json_request(
+                        ElasticsearchOperation::BulkWrite,
+                        Method::PUT,
+                        &format!("/{endpoint_index}/_doc/{i}?refresh=true"),
+                        |r| r.json(&doc),
+                    )
+                    .await
+                    .unwrap();
+            }
+            let page = service
+                .http_bodies_in_networks(&["203.0.113.0/24".to_owned()], None, 1)
+                .await
+                .unwrap();
+            assert_eq!(page.len(), 1);
+            let next = service
+                .http_bodies_in_networks(&["203.0.113.0/24".to_owned()], Some(&page[0].0), 10)
+                .await
+                .unwrap();
+            assert_eq!(
+                next.len(),
+                1,
+                "search_after continues after the first endpoint"
+            );
+            let config = crate::domain_scope::ScopeConfig {
+                domains: ["example.com".into()].into(),
+                authorized_cidrs: vec!["203.0.113.0/24".parse().unwrap()],
+                ..Default::default()
+            }
+            .normalize()
+            .unwrap();
+            let output = feedback::web_harvest(&service, &config, &["cdn-shared.net".to_owned()])
+                .await
+                .unwrap();
+            assert_eq!(output.scanned, 2);
+            let assets: Vec<&str> = output.assets.iter().map(|a| a.domain.as_str()).collect();
+            assert_eq!(assets, vec!["app.example.com"]);
+            let roots: Vec<(&str, bool)> = output
+                .relations
+                .iter()
+                .map(|relation| (relation.root.as_str(), relation.strong))
+                .collect();
+            assert_eq!(
+                roots,
+                vec![("partner.net", false)],
+                "only roots linked from several endpoints, never as strong relations"
             );
         };
         let result =
