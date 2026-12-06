@@ -1601,7 +1601,7 @@ async fn native_service_creation_and_preview_agree_on_node_capabilities() {
     for budget in [10_i32, 11] {
         f.pool.get().await.unwrap().execute(
             "UPDATE scanner_info SET scan_capabilities=$2 WHERE scanner_id=$1",
-            &[&scanner.to_string(), &json!({"profiles":["udp_inventory"],"max_service_probes":budget,"service_protocols":["dns_udp","enip_udp","bacnet","snmp","coap","rpcbind_udp","sql_browser","http3","quic","dtls","tftp"]})]
+            &[&scanner.to_string(), &json!({"profiles":["udp_inventory"],"plan_versions":[4],"max_service_probes":budget,"service_protocols":["dns_udp","enip_udp","bacnet","snmp","coap","rpcbind_udp","sql_browser","http3","quic","dtls","tftp"]})]
         ).await.unwrap();
         let response = test::call_service(
             &app,
@@ -1667,6 +1667,7 @@ async fn native_service_creation_and_preview_agree_on_node_capabilities() {
     ] {
         let capabilities = json!({
             "profiles": ["udp_inventory"],
+            "plan_versions": [4],
             "max_service_probes": budget,
             "service_protocols": protocols
         });

@@ -9,6 +9,8 @@ use uuid::Uuid;
 use super::target::{TargetIP, check_port, parsing_target};
 use crate::{admin, audit};
 
+pub(crate) const UDP_RANGE_PLAN_VERSION: u16 = 4;
+
 /// Default task port set when the caller leaves ports empty: the low 11000
 /// ports plus well-known service ports above that range.
 pub const DEFAULT_SCAN_PORTS: &str = "1-11000,11211,20000,27017,47808,11210,11300,11371,12174,13720,13721,16379,16992,16993,17185,19071,26379,27018,27019,28015,29015,34962-34964,37777,44818,50000,50090,51413,51820,60010,60030,61613,61616,62078,64738";
@@ -212,6 +214,7 @@ impl TransportInventory {
                 return Err("select at least one UDP service");
             }
             let udp_plan = build_service_scan_plan("udp_inventory", &udp.services)?;
+            plan["version"] = serde_json::json!(UDP_RANGE_PLAN_VERSION);
             plan["required_services"] = udp_plan["required_services"].clone();
             plan["udp_inventory"] = serde_json::json!({
                 "ports": udp.ports,
@@ -369,7 +372,7 @@ pub fn build_scan_plan(profile: &str) -> Result<Value, &'static str> {
         _ => return Err("unsupported scan profile"),
     };
     Ok(serde_json::json!({
-        "version": if profile == "udp_inventory" {2} else {1},
+        "version": if profile == "udp_inventory" {UDP_RANGE_PLAN_VERSION} else {1},
         "profile": profile,
         "stages": stages,
     }))
@@ -467,7 +470,7 @@ mod service_plan_tests {
             input.build_plan(profile, &[], &Default::default(), targets)
         };
         let plan = build("service_inventory", &targets).unwrap();
-        assert_eq!(plan["version"], 3);
+        assert_eq!(plan["version"], UDP_RANGE_PLAN_VERSION);
         assert_eq!(plan["tcp_services"], serde_json::json!(["ssh"]));
         assert_eq!(
             plan["required_services"],
@@ -475,7 +478,7 @@ mod service_plan_tests {
         );
         assert_eq!(plan["udp_inventory"]["ports"], "53,443");
         assert_eq!(plan["udp_inventory"]["skip_open_tcp"], true);
-        assert!(build("service_inventory", &["192.0.0.0/16".into()]).is_err());
+        assert!(build("service_inventory", &["192.0.0.0/16".into()]).is_ok());
         assert!(build("vulnerability_scan", &targets).is_err());
     }
 
@@ -675,50 +678,32 @@ pub fn validate_udp_targets(
     if profile != "udp_inventory" {
         return Ok(());
     }
-    let mut count = 0u128;
-    for target in targets {
-        let net: IpNet = target
-            .parse()
-            .or_else(|_| target.parse::<std::net::IpAddr>().map(Into::into))
-            .map_err(|_| "invalid UDP IP target")?;
-        let bits = match net {
-            IpNet::V4(n) => 32 - n.prefix_len(),
-            IpNet::V6(n) => 128 - n.prefix_len(),
-        };
-        count = count.saturating_add(1u128.checked_shl(bits as u32).unwrap_or(u128::MAX));
-        let addr = net.addr().to_canonical();
-        if count > 256
-            || addr.is_multicast()
-            || addr.is_unspecified()
-            || addr == std::net::Ipv4Addr::BROADCAST
-        {
-            return Err("UDP inventory supports at most 256 unicast addresses");
-        }
-    }
-    let mut selected = std::collections::HashSet::new();
-    for part in ports.split(',') {
-        let mut pair = part.trim().split('-');
-        let first: u16 = pair
-            .next()
-            .unwrap_or("")
-            .parse()
-            .map_err(|_| "explicit UDP ports required")?;
-        let last: u16 = pair
-            .next()
-            .map(str::parse)
-            .transpose()
-            .map_err(|_| "invalid UDP range")?
-            .unwrap_or(first);
-        if first == 0 || last < first || last - first > 31 || pair.next().is_some() {
-            return Err("UDP inventory supports at most 32 explicit ports");
-        }
-        selected.extend(first..=last);
-        if selected.len() > 32 {
-            return Err("UDP inventory supports at most 32 explicit ports");
-        }
-    }
-    if count == 0 || selected.is_empty() {
+    if targets.is_empty() {
         return Err("empty UDP targets");
+    }
+    for target in targets {
+        let net = crate::scan_control::target::parse_ip_or_cidr(target)
+            .map_err(|_| "invalid UDP IP target")?;
+        let last = match net {
+            IpNet::V4(net) if net.prefix_len() < 31 => {
+                std::net::IpAddr::V4(std::net::Ipv4Addr::from_bits(net.broadcast().to_bits() - 1))
+            }
+            _ => net.broadcast(),
+        };
+        let unicast = |ip: std::net::IpAddr| {
+            let ip = ip.to_canonical();
+            !ip.is_multicast() && !ip.is_unspecified() && ip != std::net::Ipv4Addr::BROADCAST
+        };
+        if !unicast(net.addr()) || !unicast(last) {
+            return Err("UDP targets must be unicast");
+        }
+    }
+    if !crate::scan_control::target::check_port(ports)
+        || !ports
+            .split(',')
+            .all(|range| crate::access::parse_port_range(range).is_some())
+    {
+        return Err("explicit UDP ports required");
     }
     Ok(())
 }
@@ -819,12 +804,12 @@ mod protocol_options_tests {
         );
     }
     #[test]
-    fn udp_inventory_supports_automatic_protocols_and_remains_version_two_and_bounded() {
+    fn udp_inventory_supports_automatic_protocols_and_normal_scan_ranges() {
         let services = UDP_INVENTORY_SERVICES.map(String::from);
         let plan =
             build_service_scan_plan_with_options("udp_inventory", &services, &Default::default())
                 .unwrap();
-        assert_eq!(plan["version"], 2);
+        assert_eq!(plan["version"], UDP_RANGE_PLAN_VERSION);
         assert_eq!(plan["stages"].as_array().unwrap().len(), 1);
         assert_eq!(plan["required_services"], serde_json::json!(services));
         assert_eq!(
@@ -852,11 +837,13 @@ mod protocol_options_tests {
         assert!(
             validate_udp_targets("udp_inventory", &["192.0.2.1".into()], "53,44818,47808").is_ok()
         );
-        assert!(validate_udp_targets("udp_inventory", &["10.0.0.0/16".into()], "53").is_err());
+        assert!(validate_udp_targets("udp_inventory", &["10.0.0.0/16".into()], "53").is_ok());
         assert!(
             validate_udp_targets("udp_inventory", &["::ffff:224.0.0.1".into()], "123").is_err()
         );
-        assert!(validate_udp_targets("udp_inventory", &["192.0.2.1".into()], "1-65535").is_err());
+        assert!(validate_udp_targets("udp_inventory", &["192.0.2.1".into()], "1-65535").is_ok());
+        assert!(validate_udp_targets("udp_inventory", &["192.0.2.1".into()], "53, 443").is_err());
+        assert!(validate_udp_targets("udp_inventory", &["192.0.2.1".into()], "53-1").is_err());
         let options = ServiceProbeOptions {
             modbus_unit_id: Some(7),
             ..Default::default()

@@ -442,8 +442,9 @@ pub fn required_stage_engine_gate(scanner_alias: &str, plan_expr: &str) -> Strin
         )
     };
     format!(
-        "AND (COALESCE(({plan_expr})::jsonb->>'version','1') <> '3' \
-         OR COALESCE({scanner_alias}.scan_capabilities->'plan_versions','[]'::jsonb) @> '[3]'::jsonb) \
+        "AND (COALESCE(({plan_expr})::jsonb->>'version','1') NOT IN ('3','4') \
+         OR COALESCE({scanner_alias}.scan_capabilities->'plan_versions','[]'::jsonb) \
+            @> jsonb_build_array(({plan_expr})::jsonb->'version')) \
          AND NOT EXISTS ( \
          SELECT 1 FROM jsonb_array_elements(COALESCE(({plan_expr})::jsonb->'stages','[]'::jsonb)) AS nm_required_stage \
          WHERE COALESCE((nm_required_stage->>'required')::BOOLEAN, FALSE) AND ( \
