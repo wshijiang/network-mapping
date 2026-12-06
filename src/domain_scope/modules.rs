@@ -3,8 +3,8 @@
 //! local DNS record index. Results become ES assets via [`store_names`].
 use super::config::{ScopeConfig, within};
 use super::{
-    AssetUpsert, MODULE_BRUTEFORCE, MODULE_CT_CRTSH, MODULE_DNS_GRAPH, MODULE_LOCAL_INVENTORY,
-    MODULE_PERMUTATION, MODULE_TLS_SAN, MODULE_WEB_HARVEST,
+    AssetUpsert, MODULE_BRUTEFORCE, MODULE_CT_CRTSH, MODULE_DNS_GRAPH, MODULE_INVENTORY_QUERY,
+    MODULE_LOCAL_INVENTORY, MODULE_PERMUTATION, MODULE_TLS_SAN, MODULE_WEB_HARVEST,
 };
 use crate::elasticsearch::ElasticsearchService;
 use deadpool_postgres::Pool;
@@ -25,6 +25,7 @@ pub fn seeds(config: &ScopeConfig, module: &str) -> Vec<String> {
         | MODULE_DNS_GRAPH
         | MODULE_TLS_SAN
         | MODULE_WEB_HARVEST
+        | MODULE_INVENTORY_QUERY
         | MODULE_PERMUTATION => {
             vec![SCOPE_SEED.to_owned()]
         }
@@ -42,6 +43,7 @@ pub fn applicable(config: &ScopeConfig, module: &str, seed: &str) -> bool {
             !(config.authorized_cidrs.is_empty() && config.networks.is_empty())
         }
         MODULE_DNS_GRAPH => config.budget.max_depth > 0,
+        MODULE_INVENTORY_QUERY => !config.inventory_queries.is_empty(),
         MODULE_BRUTEFORCE | MODULE_PERMUTATION => {
             config.active.authorized && config.mode != super::config::Mode::Paused
         }

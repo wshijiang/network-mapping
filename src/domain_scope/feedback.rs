@@ -5,7 +5,9 @@
 //! server-side and never contact a target.
 use super::config::ScopeConfig;
 use super::related::{Relation, registrable_root, shared_infrastructure};
-use super::{AssetUpsert, MODULE_DNS_GRAPH, MODULE_TLS_SAN, MODULE_WEB_HARVEST};
+use super::{
+    AssetUpsert, MODULE_DNS_GRAPH, MODULE_INVENTORY_QUERY, MODULE_TLS_SAN, MODULE_WEB_HARVEST,
+};
 use crate::dns::canonical_scan_domain;
 use crate::elasticsearch::ElasticsearchService;
 use deadpool_postgres::Pool;
@@ -412,6 +414,94 @@ pub(crate) async fn web_harvest(
     Ok(output)
 }
 
+/// Data scope of the scope owner's searches: administrators see the global
+/// view, everyone else only their own assets.
+pub(crate) async fn owner_data_scope(
+    pool: &Pool,
+    owner: i32,
+) -> Result<(&'static str, i32), String> {
+    let role: Option<i32> = pool
+        .get()
+        .await
+        .map_err(|error| error.to_string())?
+        .query_opt("SELECT role FROM users WHERE id=$1", &[&owner])
+        .await
+        .map_err(|error| error.to_string())?
+        .map(|row| row.get(0));
+    Ok(match role {
+        Some(crate::access::ADMIN) => ("global", 0),
+        _ => ("user", owner),
+    })
+}
+
+/// `inventory_query`: the user's own asset searches vouch for ownership, so the
+/// certificate names of the matched endpoints are seeds. In-scope names become
+/// assets; other registrable roots are strong relations (admitted per the
+/// scope's inclusion policy).
+pub(crate) async fn inventory_query(
+    es: &ElasticsearchService,
+    config: &ScopeConfig,
+    data_scope: (&str, i32),
+    limit: usize,
+    shared: &[String],
+) -> Result<Output, String> {
+    use crate::handlers::search_dsl::{ElasticsearchCompilation, parse_and_compile_elasticsearch};
+    let mut output = Output::default();
+    let mut assets: BTreeMap<String, AssetUpsert> = BTreeMap::new();
+    let mut roots: BTreeMap<String, Relation> = BTreeMap::new();
+    for query in &config.inventory_queries {
+        let filter = match parse_and_compile_elasticsearch(query) {
+            Ok(ElasticsearchCompilation::Supported(filter))
+            | Ok(ElasticsearchCompilation::RequiresElasticsearch(filter)) => filter,
+            _ => continue,
+        };
+        let remaining = limit.saturating_sub(output.scanned);
+        if remaining == 0 {
+            output.truncated = true;
+            break;
+        }
+        let (names, truncated) = es
+            .certificate_names_for_filter(data_scope.0, data_scope.1, filter, remaining)
+            .await?;
+        output.truncated |= truncated;
+        output.scanned += names.len();
+        for (raw, sample) in names {
+            let trimmed = raw.trim_start_matches("*.");
+            if trimmed.parse::<IpAddr>().is_ok() {
+                continue;
+            }
+            let Some(name) = clean(trimmed) else { continue };
+            if let Some(suffix) = config.matching_suffix(&name) {
+                assets.entry(name.clone()).or_insert_with(|| AssetUpsert {
+                    suffix: suffix.to_owned(),
+                    source: MODULE_INVENTORY_QUERY.to_owned(),
+                    depth: 0,
+                    excluded: config.excluded(&name),
+                    domain: name,
+                });
+                continue;
+            }
+            let Some(root) = registrable_root(&name) else {
+                continue;
+            };
+            if shared_infrastructure(&root, shared) || config.excluded(&root) {
+                continue;
+            }
+            roots.entry(root.clone()).or_insert_with(|| Relation {
+                root,
+                module: MODULE_INVENTORY_QUERY.to_owned(),
+                relation: "query".into(),
+                strong: true,
+                sample: if sample.is_empty() { name } else { sample },
+                depth: 1,
+            });
+        }
+    }
+    output.assets = assets.into_values().collect();
+    output.relations = roots.into_values().take(MAX_RELATIONS_PER_RUN).collect();
+    Ok(output)
+}
+
 /// Upgrades pending roots whose own names already resolve into the scope's
 /// networks (plan §6.5 "A/AAAA 落在授权网段"). Returns strong relations.
 pub(crate) async fn network_relations(
@@ -487,6 +577,10 @@ pub(crate) async fn run(
         MODULE_DNS_GRAPH => dns_graph(es, config, scope, limit, shared).await?,
         MODULE_TLS_SAN => tls_san(es, config, limit, shared).await?,
         MODULE_WEB_HARVEST => web_harvest(es, config, shared).await?,
+        MODULE_INVENTORY_QUERY => {
+            let data_scope = owner_data_scope(pool, owner).await?;
+            inventory_query(es, config, data_scope, limit, shared).await?
+        }
         _ => return Err(format!("unknown feedback module {module}")),
     };
     let mut relations = output.relations;

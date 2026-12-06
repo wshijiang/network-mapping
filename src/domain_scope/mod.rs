@@ -27,21 +27,28 @@ pub const MODULE_LOCAL_INVENTORY: &str = "local_inventory";
 pub const MODULE_DNS_GRAPH: &str = "dns_graph";
 pub const MODULE_TLS_SAN: &str = "tls_san";
 pub const MODULE_WEB_HARVEST: &str = "web_harvest";
+pub const MODULE_INVENTORY_QUERY: &str = "inventory_query";
 pub const MODULE_BRUTEFORCE: &str = "bruteforce";
 pub const MODULE_PERMUTATION: &str = "permutation";
-pub const MODULES: [&str; 7] = [
+pub const MODULES: [&str; 8] = [
     MODULE_CT_CRTSH,
     MODULE_LOCAL_INVENTORY,
     MODULE_DNS_GRAPH,
     MODULE_TLS_SAN,
     MODULE_WEB_HARVEST,
+    MODULE_INVENTORY_QUERY,
     MODULE_BRUTEFORCE,
     MODULE_PERMUTATION,
 ];
 /// Modules that query the targets' DNS through a scanner and so need authorization.
 pub const ACTIVE_MODULES: [&str; 2] = [MODULE_BRUTEFORCE, MODULE_PERMUTATION];
 /// Server-side modules that read local data instead of fetching a CT snapshot.
-pub const FEEDBACK_MODULES: [&str; 3] = [MODULE_DNS_GRAPH, MODULE_TLS_SAN, MODULE_WEB_HARVEST];
+pub const FEEDBACK_MODULES: [&str; 4] = [
+    MODULE_DNS_GRAPH,
+    MODULE_TLS_SAN,
+    MODULE_WEB_HARVEST,
+    MODULE_INVENTORY_QUERY,
+];
 pub const SOURCE_RELATED_ROOT: &str = "related_root";
 pub const SOURCE_SEED: &str = "seed";
 pub const SOURCE_MANUAL: &str = "manual";
@@ -51,7 +58,7 @@ pub const TASK_STRATEGY: &str = "domain_scope";
 pub fn source_weights() -> Value {
     json!({
         SOURCE_SEED: 50, SOURCE_MANUAL: 40, MODULE_CT_CRTSH: 40, MODULE_LOCAL_INVENTORY: 30,
-        "federation": 40, "dns_graph": 30, "tls_san": 30, SOURCE_RELATED_ROOT: 30, "web_harvest": 30,
+        "federation": 40, "inventory_query": 50, "dns_graph": 30, "tls_san": 30, SOURCE_RELATED_ROOT: 30, "web_harvest": 30,
         "axfr": 60, "reverse_ptr": 30, "bruteforce": 0, "permutation": 0,
     })
 }

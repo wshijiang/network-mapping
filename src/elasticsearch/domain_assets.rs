@@ -804,6 +804,39 @@ impl ElasticsearchService {
             .iter()
             .map(|network| json!({"term": {"ip": network}}))
             .collect();
+        self.certificate_names(
+            json!({"bool": {"filter": [
+                {"term": {"scope_type": "global"}}, {"term": {"scope_id": 0}},
+                {"bool": {"should": network_filters, "minimum_should_match": 1}}
+            ]}}),
+            limit,
+        )
+        .await
+    }
+
+    /// Distinct certificate names of the current endpoints a search filter
+    /// matches inside the given data scope (the scope owner's view).
+    pub(crate) async fn certificate_names_for_filter(
+        &self,
+        scope_type: &str,
+        scope_id: i32,
+        filter: Value,
+        limit: usize,
+    ) -> Result<(Vec<(String, String)>, bool), String> {
+        let mut took = 0;
+        let filter = self
+            .resolve_search_filter(scope_type, scope_id, filter, &mut took)
+            .await?;
+        self.certificate_names(scoped_asset_query(scope_type, scope_id, filter), limit)
+            .await
+    }
+
+    /// `(name, sample ip)` per distinct `tls_names` value of the endpoints `query` matches.
+    async fn certificate_names(
+        &self,
+        query: Value,
+        limit: usize,
+    ) -> Result<(Vec<(String, String)>, bool), String> {
         let mut names: Vec<(String, String)> = Vec::new();
         let mut after: Option<Value> = None;
         loop {
@@ -816,11 +849,7 @@ impl ElasticsearchService {
                 .scan_query(
                     ScanQueryIndex::CurrentEndpoints,
                     &json!({
-                        "size": 0, "track_total_hits": false,
-                        "query": {"bool": {"filter": [
-                            {"term": {"scope_type": "global"}}, {"term": {"scope_id": 0}},
-                            {"bool": {"should": network_filters, "minimum_should_match": 1}}
-                        ]}},
+                        "size": 0, "track_total_hits": false, "query": query,
                         "aggs": {"names": {"composite": composite, "aggs": {
                             "sample": {"top_hits": {"size": 1, "_source": ["ip"]}}
                         }}}
@@ -1518,6 +1547,126 @@ mod tests {
                 vec![("partner.net", true)],
                 "shared infrastructure and IP literals never become related roots"
             );
+        };
+        let result =
+            futures_util::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(outcome)).await;
+        let _ = service
+            .send_json_request(
+                ElasticsearchOperation::IndexAdmin,
+                Method::DELETE,
+                &format!("/{endpoint_index}"),
+                |r| r,
+            )
+            .await;
+        if let Err(panic) = result {
+            std::panic::resume_unwind(panic);
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires STORAGE_TEST_CONFIG_PATH and creates isolated local ES resources"]
+    async fn live_inventory_query_reads_certificate_names_in_the_owner_scope() {
+        use crate::domain_scope::feedback;
+        let config_path = std::env::var("STORAGE_TEST_CONFIG_PATH").expect("test config path");
+        let mut config = crate::config::Config::from_file(config_path).elasticsearch;
+        config.current_endpoint_index = format!("nm-test-endpoints-{}", Uuid::new_v4().simple());
+        let endpoint_index = config.current_endpoint_index.clone();
+        let service = ElasticsearchService::new(config).unwrap();
+        service.open_api_test_ready();
+        let outcome = async {
+            service
+                .ensure_named_index(
+                    &endpoint_index,
+                    &super::super::scan_endpoint_index_definition(0),
+                )
+                .await
+                .unwrap();
+            // (scope, ip, port, names): the global view and one user's own view.
+            let endpoints = [
+                (
+                    "global",
+                    0,
+                    "198.51.100.1",
+                    443,
+                    json!(["www.example.com", "api.partner.net", "cdn-shared.net"]),
+                ),
+                (
+                    "global",
+                    0,
+                    "198.51.100.2",
+                    8443,
+                    json!(["other.example.com"]),
+                ),
+                (
+                    "global",
+                    0,
+                    "198.51.100.3",
+                    443,
+                    json!(["not-in-query.org"]),
+                ),
+                (
+                    "user",
+                    7,
+                    "198.51.100.1",
+                    443,
+                    json!(["www.example.com", "private.example.org"]),
+                ),
+            ];
+            for (i, (scope_type, scope_id, ip, port, names)) in endpoints.iter().enumerate() {
+                let doc = json!({"scope_type": scope_type, "scope_id": scope_id, "endpoint_key": format!("{scope_type}:{ip}:{port}"),
+                    "ip": ip, "port": port, "tls_names": names, "last_seen": Utc::now()});
+                service
+                    .send_json_request(
+                        ElasticsearchOperation::BulkWrite,
+                        Method::PUT,
+                        &format!("/{endpoint_index}/_doc/{i}?refresh=true"),
+                        |r| r.json(&doc),
+                    )
+                    .await
+                    .unwrap();
+            }
+            let config = crate::domain_scope::ScopeConfig {
+                domains: ["example.com".into()].into(),
+                inventory_queries: vec![
+                    "ip IN 198.51.100.0/30 AND port IN (443, 8443) AND NOT ip = 198.51.100.3"
+                        .into(),
+                ],
+                ..Default::default()
+            }
+            .normalize()
+            .unwrap();
+            let shared = ["cdn-shared.net".to_owned()];
+            let output =
+                feedback::inventory_query(&service, &config, ("global", 0), 1_000, &shared)
+                    .await
+                    .unwrap();
+            let assets: Vec<&str> = output.assets.iter().map(|a| a.domain.as_str()).collect();
+            assert_eq!(assets, vec!["other.example.com", "www.example.com"]);
+            assert!(
+                output
+                    .assets
+                    .iter()
+                    .all(|a| a.depth == 0 && a.source == "inventory_query")
+            );
+            let roots: Vec<(&str, bool)> = output
+                .relations
+                .iter()
+                .map(|relation| (relation.root.as_str(), relation.strong))
+                .collect();
+            assert_eq!(
+                roots,
+                vec![("partner.net", true)],
+                "shared infrastructure is skipped"
+            );
+
+            // A user's own view contains only their copy of the data.
+            let output = feedback::inventory_query(&service, &config, ("user", 7), 1_000, &shared)
+                .await
+                .unwrap();
+            let assets: Vec<&str> = output.assets.iter().map(|a| a.domain.as_str()).collect();
+            assert_eq!(assets, vec!["www.example.com"]);
+            let roots: Vec<&str> = output.relations.iter().map(|r| r.root.as_str()).collect();
+            assert_eq!(roots, vec!["example.org"]);
         };
         let result =
             futures_util::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(outcome)).await;

@@ -9,6 +9,8 @@ use std::collections::BTreeSet;
 pub const MAX_DOMAIN_SEEDS: usize = 1_000;
 pub const MAX_NETWORKS: usize = 256;
 pub const MAX_EXCLUDED_DOMAINS: usize = 1_024;
+pub const MAX_INVENTORY_QUERIES: usize = 10;
+pub const MAX_INVENTORY_QUERY_LENGTH: usize = 512;
 pub const MAX_AUTO_ROOTS_PER_DAY: u32 = 100_000;
 pub const DEFAULT_AUTO_ROOTS_PER_DAY: u32 = 1_000;
 
@@ -62,6 +64,7 @@ pub struct Modules {
     pub dns_graph: ModuleSchedule,
     pub tls_san: ModuleSchedule,
     pub web_harvest: ModuleSchedule,
+    pub inventory_query: ModuleSchedule,
     /// Active modules stay off until the scope owner confirms authorization.
     pub bruteforce: ModuleSchedule,
     pub permutation: ModuleSchedule,
@@ -79,6 +82,7 @@ impl Default for Modules {
             dns_graph: ModuleSchedule::default(),
             tls_san: ModuleSchedule::default(),
             web_harvest: ModuleSchedule::default(),
+            inventory_query: ModuleSchedule::default(),
             bruteforce: active.clone(),
             permutation: active,
         }
@@ -118,6 +122,7 @@ impl Modules {
             super::MODULE_DNS_GRAPH => Some(&self.dns_graph),
             super::MODULE_TLS_SAN => Some(&self.tls_san),
             super::MODULE_WEB_HARVEST => Some(&self.web_harvest),
+            super::MODULE_INVENTORY_QUERY => Some(&self.inventory_query),
             super::MODULE_BRUTEFORCE => Some(&self.bruteforce),
             super::MODULE_PERMUTATION => Some(&self.permutation),
             _ => None,
@@ -160,6 +165,9 @@ pub struct ScopeConfig {
     pub domains: BTreeSet<String>,
     /// Networks whose locally known DNS names are discovery seeds.
     pub networks: Vec<IpNet>,
+    /// Search statements over the owner's local asset inventory; the certificate
+    /// names of the endpoints they match are discovery seeds.
+    pub inventory_queries: Vec<String>,
     /// Derived: `domains` plus included related roots. Read by SQL guards.
     pub suffixes: BTreeSet<String>,
     /// Related roots admitted automatically or manually (P1 fills this).
@@ -184,6 +192,7 @@ impl Default for ScopeConfig {
             mode: Mode::Discover,
             domains: BTreeSet::new(),
             networks: Vec::new(),
+            inventory_queries: Vec::new(),
             suffixes: BTreeSet::new(),
             included_roots: BTreeSet::new(),
             network_domains: false,
@@ -215,6 +224,37 @@ fn canonical_networks(values: &[IpNet]) -> Vec<IpNet> {
     networks
 }
 
+/// Trims, deduplicates and syntax-checks the asset-query seeds.
+fn normalize_queries(values: &[String]) -> Result<Vec<String>, String> {
+    let mut queries: Vec<String> = Vec::new();
+    for value in values {
+        let query = value.trim();
+        if query.is_empty() || queries.iter().any(|known| known == query) {
+            continue;
+        }
+        if query.chars().count() > MAX_INVENTORY_QUERY_LENGTH {
+            return Err(format!(
+                "资产查询不能超过 {MAX_INVENTORY_QUERY_LENGTH} 个字符"
+            ));
+        }
+        use crate::handlers::search_dsl::{
+            ElasticsearchCompilation, parse_and_compile_elasticsearch,
+        };
+        match parse_and_compile_elasticsearch(query) {
+            Ok(ElasticsearchCompilation::Unsupported) => {
+                return Err(format!("资产查询暂不受支持：{query}"));
+            }
+            Ok(_) => {}
+            Err(error) => return Err(format!("资产查询语法错误（{query}）：{}", error.message)),
+        }
+        queries.push(query.to_owned());
+    }
+    if queries.len() > MAX_INVENTORY_QUERIES {
+        return Err(format!("资产查询最多 {MAX_INVENTORY_QUERIES} 条"));
+    }
+    Ok(queries)
+}
+
 fn in_range<T: PartialOrd + Copy>(value: T, min: T, max: T) -> bool {
     value >= min && value <= max
 }
@@ -236,8 +276,10 @@ impl ScopeConfig {
             .chain(self.included_roots.iter())
             .cloned()
             .collect();
-        if self.domains.is_empty() && self.networks.is_empty() {
-            return Err("至少需要一个根域或网段种子".into());
+        self.inventory_queries = normalize_queries(&self.inventory_queries)?;
+        if self.domains.is_empty() && self.networks.is_empty() && self.inventory_queries.is_empty()
+        {
+            return Err("至少需要一个根域、网段或资产查询种子".into());
         }
         if self.domains.len() > MAX_DOMAIN_SEEDS
             || self.included_roots.len() > MAX_DOMAIN_SEEDS * 10
@@ -276,6 +318,7 @@ impl ScopeConfig {
             ("DNS 关系图", &self.modules.dns_graph),
             ("证书 SAN", &self.modules.tls_san),
             ("网页链接", &self.modules.web_harvest),
+            ("资产查询", &self.modules.inventory_query),
             ("字典爆破", &self.modules.bruteforce),
             ("变异组合", &self.modules.permutation),
         ] {
@@ -408,5 +451,34 @@ mod tests {
             Some("corp.example.net")
         );
         assert!(within("example.com", "example.com"));
+    }
+
+    #[test]
+    fn inventory_queries_are_checked_trimmed_and_deduplicated() {
+        let mut config = ScopeConfig {
+            inventory_queries: vec![
+                "  port = 443  ".into(),
+                "port = 443".into(),
+                "".into(),
+                "tag = \"生产环境\"".into(),
+            ],
+            ..Default::default()
+        };
+        // A query alone is a valid seed.
+        config = config.normalize().unwrap();
+        assert_eq!(
+            config.inventory_queries,
+            vec!["port = 443", "tag = \"生产环境\""]
+        );
+
+        let mut bad = base();
+        bad.inventory_queries = vec!["port =".into()];
+        assert!(bad.normalize().unwrap_err().contains("语法错误"));
+        let mut long = base();
+        long.inventory_queries = vec![format!("banner ~ \"{}\"", "a".repeat(600))];
+        assert!(long.normalize().is_err());
+        let mut many = base();
+        many.inventory_queries = (1..=11).map(|port| format!("port = {port}")).collect();
+        assert!(many.normalize().is_err());
     }
 }
