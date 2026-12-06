@@ -34,6 +34,12 @@
 - 资产的 `status_changed_at` 记录每次状态迁移（新建、解析成功、连续 3 次无法解析后的 `unresolved`、排除/恢复、`stale`），`diff` 接口据此回答"新增了什么、什么消失了"。
 - 超过 `budget.stale_days`（默认 30，1～3650）未被任何来源看到且不是 `resolved`/`excluded` 的资产由调度器每 30 分钟扫描一次标记为 `stale`。
 
+### 变化通知
+
+- 调度器每个范围至多每小时汇总一次窗口内的"新增域名"（`first_seen_at` 落在窗口内且未被排除）与"失联域名"（窗口内迁入 `unresolved`/`stale`、此前解析成功过、窗口前已存在），发出一条 `domain.change` 事件，列出最多 20 个样例及总数；没有变化不发事件。
+- 范围创建后 24 小时为预热期，只推进窗口水位不发通知，避免首次发现把种子衍生的名字全部播报。水位 `domain_scope.change_notified_at` 与事件去重键同事务提交，重启或多实例不会重复通知。
+- 事件复用资产监控邮件模板（规则名为范围名），站内收件人为范围所有者，类别为“监控”，深链为范围工作台“变化”标签。外部渠道须订阅 `domain.change` 且最低级别为 info。悬挂 CNAME（疑似子域接管）通知尚未实现。
+
 ### 命令行
 
 `network_mapping_server domain-scope list [--json]`、`show <ID>`、`run <ID> [--module <M>…]`、`roots <ID> [--status S]`、`wordlists`。仅需 PostgreSQL；`run` 只排队作业，由运行中的服务器执行并写入审计（`actor=cli`）。

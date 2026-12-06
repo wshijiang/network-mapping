@@ -6,6 +6,7 @@ pub(crate) mod enumeration;
 pub(crate) mod feedback;
 pub(crate) mod legacy;
 pub(crate) mod modules;
+pub(crate) mod notify;
 pub(crate) mod query;
 pub(crate) mod related;
 mod routes;

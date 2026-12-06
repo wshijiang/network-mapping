@@ -4,6 +4,9 @@
 use super::*;
 use crate::domain_scope::{AssetUpsert, DnsResolution, source_weights};
 
+/// Total number of matching domains plus a newest-first sample.
+pub(crate) type Changed = (u64, Vec<String>);
+
 const ASSET_SCHEMA_VERSION: u32 = 1;
 const BULK_CHUNK: usize = 1_000;
 
@@ -405,6 +408,54 @@ impl ElasticsearchService {
             }),
         )
         .await
+    }
+
+    /// Domains first seen in `(since, until]` and domains that stopped
+    /// resolving in the window after having resolved before, each as
+    /// `(total, newest `sample` domains)`; drives change notifications.
+    pub(crate) async fn domain_changes(
+        &self,
+        scope: Uuid,
+        since: DateTime<Utc>,
+        until: DateTime<Utc>,
+        sample: usize,
+    ) -> Result<(Changed, Changed), String> {
+        let window = |field: &str| json!({"range": {field: {"gt": since, "lte": until}}});
+        let new = json!({"bool": {
+            "filter": [{"term": {"scope_id": scope}}, window("first_seen_at")],
+            "must_not": [{"term": {"status": "excluded"}}]
+        }});
+        let gone = json!({"bool": {"filter": [
+            {"term": {"scope_id": scope}}, window("status_changed_at"),
+            {"terms": {"status": ["unresolved", "stale"]}},
+            {"exists": {"field": "last_resolved_at"}},
+            {"range": {"first_seen_at": {"lte": since}}}
+        ]}});
+        let mut sections = Vec::with_capacity(2);
+        for (query, sort) in [(new, "first_seen_at"), (gone, "status_changed_at")] {
+            let result = self
+                .domain_asset_search(&json!({
+                    "size": sample, "track_total_hits": true, "query": query,
+                    "sort": [{sort: "desc"}, {"domain": "asc"}], "_source": ["domain"]
+                }))
+                .await?;
+            let total = result
+                .pointer("/hits/total/value")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let domains = result
+                .pointer("/hits/hits")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(|hit| hit.pointer("/_source/domain").and_then(Value::as_str))
+                .map(str::to_owned)
+                .collect();
+            sections.push((total, domains));
+        }
+        let gone = sections.pop().unwrap_or_default();
+        let new = sections.pop().unwrap_or_default();
+        Ok((new, gone))
     }
 
     /// Removes the (isolated, test-only) asset index.
@@ -1431,6 +1482,129 @@ mod tests {
                 ElasticsearchOperation::IndexAdmin,
                 Method::DELETE,
                 &format!("/{endpoint_index}"),
+                |r| r,
+            )
+            .await;
+        if let Err(panic) = result {
+            std::panic::resume_unwind(panic);
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires STORAGE_TEST_CONFIG_PATH and creates isolated local ES resources"]
+    async fn live_domain_changes_report_new_and_lost_domains_in_a_window() {
+        use crate::domain_scope::{AssetUpsert, DnsResolution};
+        let config_path = std::env::var("STORAGE_TEST_CONFIG_PATH").expect("test config path");
+        let mut config = crate::config::Config::from_file(config_path).elasticsearch;
+        config.dns_record_index = format!("nm-test-dns-records-{}", Uuid::new_v4().simple());
+        let service = ElasticsearchService::new(config).unwrap();
+        let asset_index = service.domain_asset_index();
+        let scope = Uuid::now_v7();
+        let outcome = async {
+            let upsert = |names: &[&str]| {
+                names
+                    .iter()
+                    .map(|domain| AssetUpsert {
+                        domain: (*domain).into(),
+                        suffix: "example.com".into(),
+                        source: "seed".into(),
+                        depth: 0,
+                        excluded: false,
+                    })
+                    .collect::<Vec<_>>()
+            };
+            service
+                .upsert_domain_assets(
+                    scope,
+                    1,
+                    &upsert(&["a.example.com", "b.example.com", "c.example.com"]),
+                )
+                .await
+                .unwrap();
+            let next = Utc::now() + chrono::Duration::hours(1);
+            let answer = |domain: &str, up: bool| DnsResolution {
+                domain: domain.into(),
+                addresses: if up {
+                    vec!["203.0.113.5".parse().unwrap()]
+                } else {
+                    vec![]
+                },
+                cname: None,
+                authorized: false,
+            };
+            // a and b resolve once; c never does.
+            service
+                .reconcile_domain_resolutions(
+                    scope,
+                    &[answer("a.example.com", true), answer("b.example.com", true)],
+                    true,
+                    next,
+                )
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            let since = Utc::now();
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            // In the window: d is new, b stops resolving (three misses), c never resolved.
+            service
+                .upsert_domain_assets(scope, 1, &upsert(&["d.example.com", "e.example.com"]))
+                .await
+                .unwrap();
+            for _ in 0..3 {
+                service
+                    .reconcile_domain_resolutions(
+                        scope,
+                        &[
+                            answer("b.example.com", false),
+                            answer("c.example.com", false),
+                        ],
+                        true,
+                        next,
+                    )
+                    .await
+                    .unwrap();
+            }
+            service
+                .apply_domain_exclusions(
+                    scope,
+                    &["e.example.com".to_owned()].into(),
+                    &["example.com".to_owned()].into(),
+                )
+                .await
+                .unwrap();
+            let until = Utc::now() + chrono::Duration::seconds(5);
+            eventually(|| async {
+                refresh(&service, &asset_index).await;
+                status_of(&service, scope, "e.example.com").await["status"] == "excluded"
+            })
+            .await;
+            let (new, gone) = service
+                .domain_changes(scope, since, until, 10)
+                .await
+                .unwrap();
+            assert_eq!(
+                new.0, 1,
+                "excluded and pre-window domains are not new: {new:?}"
+            );
+            assert_eq!(new.1, vec!["d.example.com"]);
+            assert_eq!(
+                gone,
+                (1, vec!["b.example.com".to_owned()]),
+                "c never resolved"
+            );
+            let (new, gone) = service
+                .domain_changes(scope, until, until + chrono::Duration::hours(1), 10)
+                .await
+                .unwrap();
+            assert_eq!((new.0, gone.0), (0, 0), "windows do not overlap");
+        };
+        let result =
+            futures_util::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(outcome)).await;
+        let _ = service
+            .send_json_request(
+                ElasticsearchOperation::IndexAdmin,
+                Method::DELETE,
+                &format!("/{asset_index}"),
                 |r| r,
             )
             .await;

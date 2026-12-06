@@ -17,6 +17,8 @@ CREATE TABLE IF NOT EXISTS domain_scope (
 -- purged_at: ES assets of a soft-deleted scope were removed.
 ALTER TABLE domain_scope ADD COLUMN IF NOT EXISTS seeded_revision BIGINT NOT NULL DEFAULT 0;
 ALTER TABLE domain_scope ADD COLUMN IF NOT EXISTS purged_at TIMESTAMPTZ;
+-- change_notified_at: end of the last window summarized into a `domain.change` notification.
+ALTER TABLE domain_scope ADD COLUMN IF NOT EXISTS change_notified_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
 CREATE INDEX IF NOT EXISTS domain_scope_owner_idx
     ON domain_scope (owner_id, created_at DESC) WHERE deleted_at IS NULL;
 

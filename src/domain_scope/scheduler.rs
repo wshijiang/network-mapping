@@ -67,6 +67,7 @@ async fn tick(pool: &Pool, es: &ElasticsearchService, paused: bool) -> Result<()
         reconcile(pool, es).await?;
         admit_related_roots(pool, es).await?;
         mark_stale(pool, es).await?;
+        super::notify::run(pool, es).await?;
         if !paused {
             schedule_jobs(pool).await?;
             refill_dns(pool, es).await?;
