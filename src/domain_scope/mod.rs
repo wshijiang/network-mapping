@@ -120,6 +120,27 @@ impl Error {
     }
 }
 
+/// ES filter for exporting domain assets: the scopes the user may see
+/// (snapshotted at creation) AND the query. `None` when no scope is visible.
+pub(crate) async fn export_filter(
+    pool: &deadpool_postgres::Pool,
+    viewer: &Viewer,
+    query: &str,
+) -> Result<Option<Value>> {
+    let compiled = query::compile(query).map_err(|error| Error {
+        status: StatusCode::BAD_REQUEST,
+        code: "invalid_query",
+        message: Some(error.0),
+    })?;
+    let ids: Vec<String> = store::visible_scopes(pool, viewer, None)
+        .await?
+        .into_iter()
+        .map(|(id, _)| id.to_string())
+        .collect();
+    Ok((!ids.is_empty())
+        .then(|| json!({"bool": {"filter": [{"terms": {"scope_id": ids}}, compiled]}})))
+}
+
 impl From<tokio_postgres::Error> for Error {
     fn from(error: tokio_postgres::Error) -> Self {
         tracing::warn!(event = "DomainScopeDatabaseError", %error);

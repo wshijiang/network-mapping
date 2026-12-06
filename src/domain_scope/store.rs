@@ -113,6 +113,20 @@ pub(super) async fn list(pool: &Pool, viewer: &Viewer) -> Result<Vec<Row>> {
         .await?)
 }
 
+/// `(id, name)` of the scopes the viewer may see, optionally narrowed to one.
+pub(crate) async fn visible_scopes(
+    pool: &Pool,
+    viewer: &Viewer,
+    only: Option<Uuid>,
+) -> Result<Vec<(Uuid, String)>> {
+    Ok(list(pool, viewer)
+        .await?
+        .iter()
+        .map(|row| (row.get::<_, Uuid>("id"), row.get::<_, String>("name")))
+        .filter(|(id, _)| only.is_none_or(|only| only == *id))
+        .collect())
+}
+
 async fn ensure_wordlist(client: &impl GenericClient, config: &ScopeConfig) -> Result<()> {
     if let Some(id) = config.active.wordlist_id {
         let exists: bool = client
