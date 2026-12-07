@@ -637,6 +637,57 @@ mod tests {
     }
 
     #[test]
+    fn plans_a_hundred_thousand_synthetic_dictionary_labels() {
+        use std::fmt::Write as _;
+        use std::time::Instant;
+
+        let mut dictionary = String::new();
+        for index in 0..100_000 {
+            writeln!(&mut dictionary, "synthetic-{index:05}").unwrap();
+        }
+        let started = Instant::now();
+        let words = parse_wordlist(dictionary.as_bytes()).unwrap();
+        let parse_time = started.elapsed();
+        assert_eq!(words.len(), 100_000);
+
+        let defaults = ActiveEnumeration::default();
+        let started = Instant::now();
+        let (default_tasks, truncated) = plan_bruteforce("benchmark.test", &words, &defaults);
+        let default_plan_time = started.elapsed();
+        assert!(truncated);
+        assert_eq!(default_tasks.len(), 50);
+        assert_eq!(
+            default_tasks.iter().map(|task| task.queries).sum::<u64>(),
+            defaults.max_queries_per_run
+        );
+        assert_eq!(
+            default_tasks[49].options["words"].as_array().unwrap().len(),
+            1_850
+        );
+
+        let adjusted = ActiveEnumeration {
+            max_queries_per_run: 200_300,
+            ..defaults
+        };
+        let started = Instant::now();
+        let (tasks, truncated) = plan_bruteforce("benchmark.test", &words, &adjusted);
+        let full_plan_time = started.elapsed();
+        assert!(!truncated);
+        assert_eq!(tasks.len(), 50);
+        assert_eq!(tasks.iter().map(|task| task.queries).sum::<u64>(), 200_300);
+        assert!(
+            tasks
+                .iter()
+                .flat_map(|task| task.options["words"].as_array().unwrap())
+                .map(|word| word.as_str().unwrap())
+                .eq(words.iter().map(String::as_str))
+        );
+        println!(
+            "100000 labels: parse={parse_time:.1?}, default_plan={default_plan_time:.1?}, full_plan={full_plan_time:.1?}"
+        );
+    }
+
+    #[test]
     fn name_tasks_group_by_the_most_specific_suffix() {
         let mut config = config();
         config.included_roots.insert("lab.example.com".into());
