@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::{Notify, Semaphore};
 
+mod asset_domains;
 mod domain_assets;
 pub(crate) use domain_assets::reversed_domain;
 mod domain_discovery;

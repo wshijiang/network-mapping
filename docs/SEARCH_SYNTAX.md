@@ -210,6 +210,8 @@ domain IN ("api.example.com", "www.example.com") AND service = "https"
 `domain:` 等同于包含匹配。支持 `=`、`!=`、`~`、`!~`、`IN` 和 `NOT IN`；不支持
 `EXISTS(domain)` 或范围比较。域名不允许写在 `has_endpoint(...)` 内。
 
+测绘结果的 `domains` 列出每个 IP 最多 8 个近期可见的当前 `A`/`AAAA` 名称。IP 资产详情的 `domains` 最多返回 50 个名称。普通用户按 DNS 记录最后一次观察的任务归属读取，具有相应全局搜索或资产详情权限的用户可读取各自入口的全局 DNS 关联。证书名称通过独立字段 `tls_names` 提供，可用 `tls.san` 搜索。联测结果提供的域名通过 `federation_domain` 返回。
+
 域名搜索依赖 Elasticsearch DNS RR 索引。DNS 记录超过 10000 条、CNAME 链的唯一域名超过
 1000 个时，接口返回 HTTP `422` 和 `DOMAIN_RESULT_TOO_BROAD`，请改用精确域名或增加其他
 条件；索引不可用时返回 HTTP `503`，不会回退到 PostgreSQL 并返回不完整结果。
@@ -567,10 +569,10 @@ Elasticsearch 存储、不访问目标，`Cache-Control: private, max-age=86400`
 （`GET /api/assets/ports`）同样返回 `icon_md5`、`favicon`、`js_names`、`js_md5s`。
 
 `took_ms` 是服务端处理本次搜索的总耗时（毫秒），从进入搜索处理开始计时，包含
-Elasticsearch 查询、情报标注、自动目标生成评估与联测合流；`es_took_ms` 是本次
-搜索触发的**全部 Elasticsearch 查询**自报耗时（各响应 `took` 字段之和，毫秒），
-含主查询与 `has_endpoint(...)`/`domain` 条件的扩展解析查询（复合聚合分页、DNS
-记录检索可能发起多次 ES 请求）。两者差值可近似反映服务端附加处理（情报标注、
+Elasticsearch 查询、情报标注、自动目标生成评估、联测合流与域名关联补充。`es_took_ms` 是
+主搜索路径的 Elasticsearch 自报耗时（各响应 `took` 字段之和，毫秒），涵盖主查询与
+`has_endpoint(...)`/`domain` 条件的扩展解析查询。复合聚合分页与 DNS 记录检索可能发起多次
+Elasticsearch 请求。两者差值可近似反映服务端附加处理（情报标注、
 生成评估等）与网络往返开销。`es_wall_ms` 是主 Elasticsearch 调用的墙钟耗时
 （毫秒，含网络往返与响应解析）；`intel_took_ms` 是威胁情报标注的累计耗时
 （毫秒，含联测新增端点的补充标注）。搜索页在结果摘要中展示 `took_ms`，悬停

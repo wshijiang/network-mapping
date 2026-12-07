@@ -96,6 +96,9 @@ struct SearchResponse {
 #[derive(Serialize)]
 struct SearchItem {
     ip_address: String,
+    domains: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    federation_domain: Option<String>,
     port: Option<i32>,
     protocol: Option<String>,
     service: Option<String>,
@@ -461,6 +464,8 @@ async fn respond_search_elasticsearch(
                 .map(|(item, intel)| SearchItem {
                     intel,
                     ip_address: item.ip_address,
+                    domains: Vec::new(),
+                    federation_domain: None,
                     port: Some(item.port),
                     protocol: item.protocol,
                     service: item.service,
@@ -547,6 +552,27 @@ async fn respond_search_elasticsearch(
             } else {
                 None
             };
+            let owner = (scope_role != crate::access::ADMIN).then_some(user.id);
+            match elasticsearch
+                .associated_domains(
+                    pool,
+                    items.iter().map(|item| item.ip_address.as_str()),
+                    owner,
+                    8,
+                )
+                .await
+            {
+                Ok(domains) => {
+                    for item in &mut items {
+                        if let Ok(address) = item.ip_address.parse::<IpAddr>()
+                            && let Some(names) = domains.get(&address)
+                        {
+                            item.domains.clone_from(names);
+                        }
+                    }
+                }
+                Err(error) => tracing::warn!(event = "SearchAssociatedDomainsUnavailable", %error),
+            }
             HttpResponse::Ok().json(SearchResponse {
                 auto_generation,
                 federation,
@@ -685,6 +711,9 @@ fn merge_federation_items(
                 item.isp = item.isp.take().or_else(|| record.isp.clone());
             }
             merge_federation_web(&mut item.web, record);
+            if item.federation_domain.is_none() {
+                item.federation_domain.clone_from(&record.domain);
+            }
             item.data_origin = Some("merged".into());
             for source in &record.sources {
                 if !item.federation_sources.contains(source) {
@@ -695,6 +724,8 @@ fn merge_federation_items(
             let item = SearchItem {
                 intel: crate::threat_intel::Annotation::default(),
                 ip_address: record.ip.clone(),
+                domains: Vec::new(),
+                federation_domain: record.domain.clone(),
                 port: Some(i32::from(record.port)),
                 protocol: Some(record.protocol.clone()),
                 service: record.service.clone(),
@@ -871,6 +902,8 @@ mod tests {
         super::SearchItem {
             intel: crate::threat_intel::Annotation::default(),
             ip_address: ip.into(),
+            domains: Vec::new(),
+            federation_domain: None,
             port: Some(port),
             protocol: Some("tcp".into()),
             service: Some("https".into()),
