@@ -2,7 +2,7 @@
 //! `(scope_id, domain)`; lifecycle merges run as painless scripts inside ES so
 //! concurrent discovery runs and DNS reconciliation never lose sources.
 use super::*;
-use crate::domain_scope::{AssetUpsert, DnsResolution, source_weights};
+use crate::domain_scope::{AssetUpsert, DnsResolution, PortScanFamily, source_weights};
 
 /// Total number of matching domains plus a newest-first sample.
 pub(crate) type Changed = (u64, Vec<String>);
@@ -63,7 +63,7 @@ const PORT_SCRIPT: &str = r#"
     def s = ctx._source;
     if (s.domain == null) { ctx.op = 'noop'; return; }
     s.port_pending_until = null;
-    s.next_scan_at = params.next_scan_at;
+    s[params.next_field] = params.next_scan_at;
     if (params.completed) { s.last_scanned_at = params.now; }
     s.updated_at = params.now;
 "#;
@@ -88,9 +88,17 @@ fn mapping() -> Value {
             "dns_task_id": {"type": "keyword"}, "port_task_id": {"type": "keyword"},
             "next_resolve_at": {"type": "date"}, "dns_pending_until": {"type": "date"},
             "next_scan_at": {"type": "date"}, "port_pending_until": {"type": "date"},
+            "next_scan_ipv4_at": {"type": "date"}, "next_scan_ipv6_at": {"type": "date"},
             "updated_at": {"type": "date"}, "status_changed_at": {"type": "date"}
         }
     })
+}
+
+fn port_due_field(family: PortScanFamily) -> &'static str {
+    match family {
+        PortScanFamily::V4 => "next_scan_ipv4_at",
+        PortScanFamily::V6 => "next_scan_ipv6_at",
+    }
 }
 
 pub(crate) fn reversed_domain(domain: &str) -> String {
@@ -244,6 +252,7 @@ impl ElasticsearchService {
         &self,
         scope: Uuid,
         domains: &[String],
+        family: PortScanFamily,
         completed: bool,
         next_scan_at: DateTime<Utc>,
     ) -> Result<(), String> {
@@ -259,7 +268,7 @@ impl ElasticsearchService {
                 push_line(
                     &mut body,
                     &json!({"script": {"lang": "painless", "source": PORT_SCRIPT, "params": {
-                        "now": now, "next_scan_at": next_scan_at, "completed": completed,
+                        "now": now, "next_field": port_due_field(family), "next_scan_at": next_scan_at, "completed": completed,
                     }}}),
                 );
             }
@@ -273,14 +282,13 @@ impl ElasticsearchService {
         &self,
         scope: Uuid,
         domains: &[String],
-        stage: &str,
+        family: Option<PortScanFamily>,
         task_id: &str,
         pending_until: DateTime<Utc>,
     ) -> Result<(), String> {
-        let (task_field, pending_field) = if stage == "dns" {
-            ("dns_task_id", "dns_pending_until")
-        } else {
-            ("port_task_id", "port_pending_until")
+        let (task_field, pending_field) = match family {
+            None => ("dns_task_id", "dns_pending_until"),
+            Some(family) => ("port_task_id", port_due_field(family)),
         };
         let mut body = String::new();
         for domain in domains {
@@ -360,19 +368,37 @@ impl ElasticsearchService {
     pub(crate) async fn due_domain_port_scans(
         &self,
         scope: Uuid,
+        family: PortScanFamily,
         limit: usize,
     ) -> Result<Vec<(String, Vec<String>)>, String> {
         self.ensure_domain_asset_index().await?;
+        let next_field = port_due_field(family);
+        // Elasticsearch indexes IPv4 as IPv4-mapped IPv6. Filter by family before paging.
+        let addresses = match family {
+            PortScanFamily::V4 => json!({"term": {"addresses": "0.0.0.0/0"}}),
+            PortScanFamily::V6 => json!({"bool": {"should": [
+                {"range": {"addresses": {"lt": "::ffff:0:0"}}},
+                {"range": {"addresses": {"gt": "::ffff:ffff:ffff"}}}
+            ], "minimum_should_match": 1}}),
+        };
         let result = self
             .domain_asset_search(&json!({
                 "size": limit, "_source": ["domain", "addresses"], "track_total_hits": false,
                 "query": {"bool": {
                     "filter": [{"term": {"scope_id": scope}}, {"term": {"status": "resolved"}},
                                {"term": {"in_authorized_network": true}},
-                               {"range": {"next_scan_at": {"lte": "now"}}}],
+                               addresses,
+                               {"bool": {"should": [
+                                   {"range": {next_field: {"lte": "now"}}},
+                                   {"bool": {
+                                       "filter": [{"range": {"next_scan_at": {"lte": "now"}}}],
+                                       "must_not": [{"exists": {"field": next_field}}]
+                                   }}
+                               ], "minimum_should_match": 1}}],
                     "must_not": [{"range": {"port_pending_until": {"gt": "now"}}}]
                 }},
-                "sort": [{"next_scan_at": "asc"}, {"domain": "asc"}]
+                "sort": [{next_field: {"order": "asc", "missing": "_first"}},
+                         {"next_scan_at": "asc"}, {"domain": "asc"}]
             }))
             .await?;
         Ok(hits(&result)
@@ -1001,6 +1027,8 @@ mod tests {
             "next_resolve_at",
             "dns_pending_until",
             "next_scan_at",
+            "next_scan_ipv4_at",
+            "next_scan_ipv6_at",
             "port_pending_until",
             "domain_reversed",
         ] {
@@ -1114,7 +1142,7 @@ mod tests {
                 .mark_domain_assets_pending(
                     scope,
                     &["a.example.com".into()],
-                    "dns",
+                    None,
                     "task-1",
                     Utc::now() + chrono::Duration::hours(1),
                 )
@@ -1141,6 +1169,7 @@ mod tests {
                     Some("edge.example.net"),
                 ),
                 ("3", "zzz.example.com", "A", Some("203.0.113.6"), None),
+                ("4", "a.example.com", "AAAA", Some("2001:db8::1"), None),
             ] {
                 let mut doc = json!({"tenant_id": "default", "dns_view_id": "system", "domain": domain, "record_type": kind,
                     "value": ip.or(target).unwrap(), "state": "active", "last_seen_ms": now_ms});
@@ -1165,10 +1194,13 @@ mod tests {
                 .current_domain_records(&domains, "system", now_ms - 1000)
                 .await
                 .unwrap();
-            assert_eq!(records.len(), 2);
+            assert_eq!(records.len(), 3);
             let scope_config = crate::domain_scope::ScopeConfig {
                 domains: ["example.com".into()].into(),
-                authorized_cidrs: vec!["203.0.113.0/24".parse().unwrap()],
+                authorized_cidrs: vec![
+                    "203.0.113.0/24".parse().unwrap(),
+                    "2001:db8::/32".parse().unwrap(),
+                ],
                 ..Default::default()
             }
             .normalize()
@@ -1182,7 +1214,7 @@ mod tests {
                 .unwrap();
             let a = status_of(&service, scope, "a.example.com").await;
             assert_eq!(a["status"], "resolved");
-            assert_eq!(a["addresses"], json!(["203.0.113.5"]));
+            assert_eq!(a["addresses"], json!(["203.0.113.5", "2001:db8::1"]));
             assert_eq!(a["cname"], "edge.example.net");
             assert_eq!(a["in_authorized_network"], true);
             assert!(a["dns_pending_until"].is_null() && a["next_scan_at"].is_string());
@@ -1201,22 +1233,36 @@ mod tests {
             );
 
             // Port scheduling and reconciliation.
-            let ports = service.due_domain_port_scans(scope, 10).await.unwrap();
-            assert_eq!(
-                ports,
-                vec![("a.example.com".to_owned(), vec!["203.0.113.5".to_owned()])]
-            );
+            let name = "a.example.com".to_owned();
+            for family in [PortScanFamily::V4, PortScanFamily::V6] {
+                let ports = service
+                    .due_domain_port_scans(scope, family, 10)
+                    .await
+                    .unwrap();
+                assert_eq!(ports[0].0, name);
+            }
             service
-                .reconcile_domain_port_scans(scope, &["a.example.com".into()], true, next)
+                .reconcile_domain_port_scans(
+                    scope,
+                    std::slice::from_ref(&name),
+                    PortScanFamily::V4,
+                    true,
+                    next,
+                )
                 .await
                 .unwrap();
             assert!(
                 service
-                    .due_domain_port_scans(scope, 10)
+                    .due_domain_port_scans(scope, PortScanFamily::V4, 10)
                     .await
                     .unwrap()
                     .is_empty()
             );
+            let v6 = service
+                .due_domain_port_scans(scope, PortScanFamily::V6, 10)
+                .await
+                .unwrap();
+            assert_eq!(v6[0].0, name, "IPv4 completion leaves IPv6 due");
             assert!(
                 status_of(&service, scope, "a.example.com").await["last_scanned_at"].is_string()
             );

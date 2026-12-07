@@ -43,9 +43,10 @@ pub(super) async fn process_one(
 ) -> Result<bool> {
     let mut c = pool.get().await?;
     let tx = c.transaction().await?;
+    let scopes_enabled = crate::domain_scope::runtime::read_from(&tx).await?.enabled;
     tx.execute("UPDATE domain_discovery_job SET status='failed',last_error='attempts_exhausted',updated_at=NOW() WHERE attempts>=3 AND (status='pending' OR (status='running' AND lease_until<NOW()))", &[]).await?;
     tx.execute("UPDATE domain_discovery_job j SET status='cancelled',last_error='owner_unavailable',claim_token=NULL,lease_until=NULL,updated_at=NOW() FROM users u WHERE j.owner_id=u.id AND (u.disabled_at IS NOT NULL OR u.deleted_at IS NOT NULL) AND j.status IN ('pending','running')", &[]).await?;
-    let row=tx.query_opt("SELECT j.* FROM domain_discovery_job j JOIN users u ON u.id=j.owner_id WHERE u.disabled_at IS NULL AND u.deleted_at IS NULL AND ((j.status='pending' AND j.available_at<=NOW()) OR (j.status='running' AND j.lease_until<NOW())) AND j.attempts<3 AND j.automatic_rule IS NULL AND (j.scope_id IS NULL OR domain_scope_job_active(j.scope_id, j.scope_revision)) ORDER BY j.created_at FOR UPDATE OF j SKIP LOCKED LIMIT 1", &[]).await?;
+    let row=tx.query_opt("SELECT j.* FROM domain_discovery_job j JOIN users u ON u.id=j.owner_id WHERE u.disabled_at IS NULL AND u.deleted_at IS NULL AND ((j.status='pending' AND j.available_at<=NOW()) OR (j.status='running' AND j.lease_until<NOW())) AND j.attempts<3 AND j.automatic_rule IS NULL AND (j.scope_id IS NULL OR ($1 AND domain_scope_job_active(j.scope_id, j.scope_revision))) ORDER BY j.created_at FOR UPDATE OF j SKIP LOCKED LIMIT 1", &[&scopes_enabled]).await?;
     let Some(row) = row else {
         tx.commit().await?;
         return Ok(false);
@@ -201,6 +202,12 @@ pub(super) async fn process_one(
                 pool.get().await?.execute(
                     "UPDATE domain_discovery_job SET status=$3,summary=$4,last_error=NULL,claim_token=NULL,lease_until=NULL,updated_at=NOW() WHERE id=$1 AND claim_token=$2 AND status='running' AND lease_until>NOW() AND domain_scope_job_active(scope_id, scope_revision)",
                     &[&id, &token, &state, &summary],
+                ).await?;
+            }
+            Err(RunError::Paused) => {
+                pool.get().await?.execute(
+                    "UPDATE domain_discovery_job SET status='pending',attempts=GREATEST(0,attempts-1),claim_token=NULL,lease_until=NULL,updated_at=NOW() WHERE id=$1 AND claim_token=$2 AND status='running' AND lease_until>NOW()",
+                    &[&id, &token],
                 ).await?;
             }
             Err(RunError::Retry(reason)) => retry(pool, id, token, reason).await?,

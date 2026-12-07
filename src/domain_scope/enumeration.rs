@@ -30,6 +30,7 @@ const PERMUTATION_BASES: usize = 20_000;
 /// Why a run could not create its tasks. `Retry` reasons are transient.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum RunError {
+    Paused,
     Retry(&'static str),
     Fail(&'static str),
     Storage(String),
@@ -113,14 +114,19 @@ const PREFIX_LABELS: [&str; 6] = ["dev", "test", "stage", "uat", "qa", "internal
 /// Variants of known names: environment tokens joined with `-`, numeric
 /// neighbours and environment sub-labels. Existing and excluded names are
 /// dropped; the result is sorted and at most `limit` long.
-pub fn permutations(config: &ScopeConfig, known: &[String], limit: usize) -> Vec<String> {
+pub fn permutations(
+    config: &ScopeConfig,
+    known: &[String],
+    limit: usize,
+    passive_roots: &[String],
+) -> Vec<String> {
     let known_set: BTreeSet<&str> = known.iter().map(String::as_str).collect();
     let mut found = BTreeSet::new();
     'bases: for name in known {
         let Some(suffix) = config.matching_suffix(name) else {
             continue;
         };
-        if name.len() <= suffix.len() {
+        if name.len() <= suffix.len() || !super::modules::allows_active_name(name, passive_roots) {
             continue;
         }
         let sub = &name[..name.len() - suffix.len() - 1];
@@ -172,6 +178,7 @@ pub fn permutations(config: &ScopeConfig, known: &[String], limit: usize) -> Vec
         .filter(|candidate| {
             !known_set.contains(candidate.as_str())
                 && !config.excluded(candidate)
+                && super::modules::allows_active_name(candidate, passive_roots)
                 && candidate.len() <= 253
                 && candidate.split('.').all(valid_label)
         })
@@ -410,9 +417,13 @@ async fn create_tasks(
     if tasks.is_empty() {
         return Ok(0);
     }
-    let max_enum_tasks = i64::from(super::runtime::read(pool).await.max_active_enum_tasks);
     let mut client = pool.get().await?;
-    let resolvers: Option<Value> = client
+    let tx = client.transaction().await?;
+    let limits = super::runtime::read_from(&tx).await?;
+    if !limits.enabled {
+        return Err(RunError::Paused);
+    }
+    let resolvers: Option<Value> = tx
         .query_one(
             "SELECT domain_scope_resolvers($1::TEXT)",
             &[&scope.config.resolver_id],
@@ -420,7 +431,6 @@ async fn create_tasks(
         .await?
         .get(0);
     let resolvers = resolvers.ok_or(RunError::Fail("resolver_unavailable"))?;
-    let tx = client.transaction().await?;
     let active: i64 = tx
         .query_one(
             "SELECT COUNT(*) FROM scan_task WHERE generation_strategy=$1 AND scan_profile='dns_enum'
@@ -429,7 +439,7 @@ async fn create_tasks(
         )
         .await?
         .get(0);
-    if active + tasks.len() as i64 > max_enum_tasks {
+    if active + tasks.len() as i64 > i64::from(limits.max_active_enum_tasks) {
         return Err(RunError::Retry("enum_queue_full"));
     }
     let base_plan = build_scan_plan("dns_enum").map_err(|_| RunError::Fail("plan_invalid"))?;
@@ -500,14 +510,24 @@ pub(crate) async fn run(
     }
     let (tasks, truncated, candidates, depth) = match module {
         MODULE_BRUTEFORCE => {
+            let passive_roots = super::modules::passive_roots(&pool.get().await?, scope.id).await?;
             if config.matching_suffix(seed) != Some(seed) {
                 return Err(RunError::Fail("seed_outside_scope"));
             }
-            let words = load_words(pool, config.active.wordlist_id).await?;
+            if !super::modules::allows_active_name(seed, &passive_roots) {
+                return Ok(json!({"skipped": "passive_root"}));
+            }
+            let mut words = load_words(pool, config.active.wordlist_id).await?;
+            if !passive_roots.is_empty() {
+                words.retain(|word| {
+                    super::modules::allows_active_name(&format!("{word}.{seed}"), &passive_roots)
+                });
+            }
             let (tasks, cut) = plan_bruteforce(seed, &words, &config.active);
             (tasks, cut, words.len(), 0)
         }
         MODULE_PERMUTATION => {
+            let passive_roots = super::modules::passive_roots(&pool.get().await?, scope.id).await?;
             let mut known = Vec::new();
             let mut after: Option<String> = None;
             loop {
@@ -523,7 +543,7 @@ pub(crate) async fn run(
                 }
             }
             let limit = (config.active.max_queries_per_run / RECORD_TYPES.len() as u64) as usize;
-            let names = permutations(config, &known, limit);
+            let names = permutations(config, &known, limit, &passive_roots);
             let (tasks, cut) = plan_names(config, &names, &config.active);
             (tasks, cut, names.len(), 1)
         }
@@ -591,7 +611,7 @@ mod tests {
             "example.com".to_owned(),
             "x.secret.example.com".to_owned(),
         ];
-        let out = permutations(&config, &known, 10_000);
+        let out = permutations(&config, &known, 10_000, &[]);
         assert!(out.contains(&"api-dev.example.com".to_owned()));
         assert!(out.contains(&"api1.example.com".to_owned()));
         assert!(
@@ -609,7 +629,7 @@ mod tests {
             "exclusions hold"
         );
         assert!(out.iter().all(|name| name.ends_with(".example.com")));
-        assert!(permutations(&config, &known, 5).len() == 5);
+        assert!(permutations(&config, &known, 5, &[]).len() == 5);
     }
 
     #[test]
@@ -753,8 +773,9 @@ mod tests {
                 )
                 .await
                 .unwrap();
-            let metadata =
-                json!({"domain_scope": {"scope_id": id, "revision": "1", "stage": "enum"}});
+            let metadata = json!({"domain_scope": {
+                "scope_id": id, "revision": "1", "stage": "enum", "module": "bruteforce",
+            }});
             let insert = |profile: &'static str, stage: &'static str| {
                 let client = &client;
                 let mut metadata = metadata.clone();
@@ -801,6 +822,36 @@ mod tests {
                 !enabled(mislabelled).await,
                 "the enum stage requires the dns_enum profile"
             );
+            client
+                .execute(
+                    "INSERT INTO domain_related_root (scope_id,root,status,passive_only)
+                 VALUES ($1,'passive.example.com','auto_included',TRUE)",
+                    &[&id],
+                )
+                .await
+                .unwrap();
+            client
+                .execute(
+                    "UPDATE scan_task SET scan_plan = $2 WHERE id=$1",
+                    &[&enum_task, &json!({"dns_enum": {"words": ["passive"]}})],
+                )
+                .await
+                .unwrap();
+            assert!(
+                !enabled(enum_task).await,
+                "queued work must respect a passive child of its seed"
+            );
+            client
+                .execute(
+                    "UPDATE scan_task SET scan_plan = $2 WHERE id=$1",
+                    &[&enum_task, &json!({"dns_enum": {"words": ["notpassive"]}})],
+                )
+                .await
+                .unwrap();
+            assert!(
+                enabled(enum_task).await,
+                "the check respects DNS label boundaries"
+            );
             for (patch, why) in [
                 (
                     "jsonb_set(config, '{active,authorized}', 'false')",
@@ -827,6 +878,22 @@ mod tests {
                     .await
                     .unwrap();
             }
+            client
+                .execute(
+                    "INSERT INTO runtime_configuration(namespace,document)
+                     VALUES ('domain_discovery','{\"enabled\":false}')
+                     ON CONFLICT (namespace) DO UPDATE SET document=EXCLUDED.document",
+                    &[],
+                )
+                .await
+                .unwrap();
+            let scope = load_scope(&pool, id).await.unwrap();
+            let (tasks, _) = plan_bruteforce("example.com", &["unused".into()], &config.active);
+            assert_eq!(
+                create_tasks(&pool, &scope, MODULE_BRUTEFORCE, 0, &tasks).await,
+                Err(RunError::Paused),
+                "a run already being planned may not create tasks after the global pause"
+            );
             // Wordlists are unique by normalised content.
             client
                 .execute(

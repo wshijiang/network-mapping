@@ -4,7 +4,7 @@
 use super::config::{Mode, ScopeConfig};
 use super::modules::seeds;
 use super::store::Scope;
-use super::{AssetUpsert, DnsResolution, MODULES, SOURCE_SEED, TASK_STRATEGY};
+use super::{AssetUpsert, DnsResolution, MODULES, PortScanFamily, SOURCE_SEED, TASK_STRATEGY};
 use crate::clock::get_unix_epoch_ms;
 use crate::config::DEFAULT_COMMON_SCAN_PORTS;
 use crate::elasticsearch::ElasticsearchService;
@@ -356,11 +356,12 @@ async fn schedule_jobs(
     let now = Utc::now();
     let mut due = Vec::new();
     for scope in &scopes {
+        let passive_roots = super::modules::passive_roots(&tx, scope.id).await?;
         for module in MODULES {
             let Some(schedule) = scope.config.modules.get(module).filter(|m| m.enabled) else {
                 continue;
             };
-            for seed in seeds(&scope.config, module) {
+            for seed in seeds(&scope.config, module, &passive_roots) {
                 if !super::modules::applicable(&scope.config, module, &seed) {
                     continue;
                 }
@@ -406,11 +407,14 @@ async fn in_flight(
     client: &impl GenericClient,
     scope: Uuid,
     stage: &str,
+    family: Option<PortScanFamily>,
 ) -> Result<BTreeSet<String>, Error> {
     Ok(client
         .query(
-            "SELECT DISTINCT unnest(domains) FROM domain_scope_task WHERE scope_id=$1 AND stage=$2 AND reconciled_at IS NULL",
-            &[&scope, &stage],
+            "SELECT DISTINCT unnest(st.domains) FROM domain_scope_task st JOIN scan_task t ON t.id=st.task_id
+             WHERE st.scope_id=$1 AND st.stage=$2 AND st.reconciled_at IS NULL
+               AND ($3::TEXT IS NULL OR t.address_family=$3)",
+            &[&scope, &stage, &family.map(PortScanFamily::as_str)],
         )
         .await?
         .iter()
@@ -452,7 +456,7 @@ async fn refill_dns(
         else {
             continue;
         };
-        let busy = in_flight(&client, scope.id, "dns").await?;
+        let busy = in_flight(&client, scope.id, "dns", None).await?;
         let due = es
             .due_domain_resolutions(scope.id, usize::from(scope.config.budget.dns_batch_size))
             .await?;
@@ -516,7 +520,7 @@ async fn refill_dns(
         es.mark_domain_assets_pending(
             scope.id,
             &allowed,
-            "dns",
+            None,
             &task_id,
             Utc::now() + ChronoDuration::hours(PENDING_HOURS),
         )
@@ -587,145 +591,156 @@ async fn refill_ports(
         .and_then(|row| row.get(0));
     let plan = build_scan_plan(PORT_PROFILE)?;
     let no_resolvers = json!([]);
-    for scope in active_scopes(&client, Some("port")).await? {
-        if slots <= 0 {
-            break;
-        }
-        if scope.config.mode != Mode::Scan {
-            continue;
-        }
-        let batch = usize::from(scope.config.budget.port_batch_size).min(platform_batch);
-        let busy = in_flight(&client, scope.id, "port").await?;
-        let due: Vec<(String, Vec<String>)> = es
-            .due_domain_port_scans(scope.id, batch)
-            .await?
-            .into_iter()
-            .filter(|(domain, _)| !busy.contains(domain))
-            .collect();
-        if due.is_empty() {
-            continue;
-        }
-        let addresses: Vec<String> = due
-            .iter()
-            .flat_map(|(_, list)| list.clone())
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .collect();
-        let allowed: BTreeMap<String, i32> = client
-            .query(
-                "SELECT host(ip), family(ip) FROM unnest($1::TEXT[]) value, LATERAL (SELECT value::INET AS ip) v
-                 WHERE domain_scope_ip_allowed($2, $3, ip)",
-                &[&addresses, &json!(scope.config), &policy],
-            )
-            .await?
-            .iter()
-            .map(|row| (row.get(0), row.get(1)))
-            .collect();
-        let tx = client.transaction().await?;
-        let mut family = None;
-        for (name, number) in [("ipv4", 4), ("ipv6", 6)] {
-            if allowed.values().any(|f| *f == number)
-                && scanner_available(
-                    &tx,
-                    name,
-                    PORT_PROFILE,
-                    &plan,
-                    &no_resolvers,
-                    scope.owner_id,
-                )
-                .await?
-            {
-                family = Some((name, number));
-                break;
+    let scopes = active_scopes(&client, Some("port")).await?;
+    // Give the other family the first slot when only one task can be queued.
+    let last_family: Option<String> = client
+        .query_opt(
+            "SELECT t.address_family FROM domain_scope_task st JOIN scan_task t ON t.id=st.task_id
+             WHERE st.stage='port' ORDER BY st.created_at DESC, st.task_id DESC LIMIT 1",
+            &[],
+        )
+        .await?
+        .map(|row| row.get(0));
+    let families = if last_family.as_deref() == Some("ipv4") {
+        [PortScanFamily::V6, PortScanFamily::V4]
+    } else {
+        [PortScanFamily::V4, PortScanFamily::V6]
+    };
+    for family in families {
+        for scope in &scopes {
+            if slots <= 0 {
+                return Ok(());
             }
-        }
-        // Domains without any allowed address are not scannable this cycle.
-        let unscannable: Vec<String> = due
-            .iter()
-            .filter(|(_, list)| !list.iter().any(|ip| allowed.contains_key(ip)))
-            .map(|(domain, _)| domain.clone())
-            .collect();
-        let Some((family_name, family_number)) = family else {
-            tx.commit().await?;
-            defer_ports(es, &scope, &unscannable).await?;
-            continue;
-        };
-        let mut targets = BTreeSet::new();
-        let mut domains = Vec::new();
-        for (domain, list) in &due {
-            let own: Vec<&String> = list
-                .iter()
-                .filter(|ip| allowed.get(*ip) == Some(&family_number))
-                .collect();
-            if own.is_empty() {
+            if scope.config.mode != Mode::Scan {
                 continue;
             }
-            let fresh = own.iter().filter(|ip| !targets.contains(**ip)).count();
-            if targets.len() + fresh > batch && !targets.is_empty() {
-                break;
+            let batch = usize::from(scope.config.budget.port_batch_size).min(platform_batch);
+            let busy = in_flight(&client, scope.id, "port", Some(family)).await?;
+            let due: Vec<(String, Vec<String>)> = es
+                .due_domain_port_scans(scope.id, family, batch)
+                .await?
+                .into_iter()
+                .filter(|(domain, _)| !busy.contains(domain))
+                .collect();
+            if due.is_empty() {
+                continue;
             }
-            targets.extend(own.into_iter().cloned());
-            domains.push(domain.clone());
-        }
-        let targets: Vec<String> = targets.into_iter().take(batch).collect();
-        let port = if scope.config.ports.is_empty() {
-            common_ports
-                .clone()
-                .filter(|ports| !ports.is_empty())
-                .unwrap_or_else(|| DEFAULT_COMMON_SCAN_PORTS.to_owned())
-        } else {
-            scope.config.ports.clone()
-        };
-        let task_id = Uuid::now_v7().to_string();
-        let mut meta = metadata(&scope, "port");
-        meta["domain_scope"]["domains"] = json!(domains.len());
-        let id: i32 = tx
-            .query_one(
-                "INSERT INTO scan_task (
-                     user_id,task_id,task_initiator,task_target,task_port,scan_profile,scan_plan,
-                     address_family,task_source,generation_strategy,generation_metadata,remarks
-                 ) VALUES ($1,$2,'system',ARRAY(SELECT value::INET FROM unnest($3::TEXT[]) value),
-                           $4,$5,$6,$7,'automatic',$8,$9,$10)
-                 RETURNING id",
-                &[
-                    &scope.owner_id,
-                    &task_id,
-                    &targets,
-                    &port,
-                    &PORT_PROFILE,
-                    &plan,
-                    &family_name,
-                    &TASK_STRATEGY,
-                    &meta,
-                    &format!("域名发现范围「{}」端口扫描", scope.name),
-                ],
+            let family_number = match family {
+                PortScanFamily::V4 => 4_i32,
+                PortScanFamily::V6 => 6_i32,
+            };
+            let addresses: Vec<&str> = due
+                .iter()
+                .flat_map(|(_, list)| list.iter().map(String::as_str))
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect();
+            let allowed: BTreeSet<String> = client
+                .query(
+                    "SELECT host(ip) FROM unnest($1::TEXT[]) value, LATERAL (SELECT value::INET AS ip) v
+                     WHERE family(ip)=$4 AND domain_scope_ip_allowed($2, $3, ip)",
+                    &[&addresses, &json!(scope.config), &policy, &family_number],
+                )
+                .await?
+                .iter()
+                .map(|row| row.get(0))
+                .collect();
+            let unscannable: Vec<String> = due
+                .iter()
+                .filter(|(_, list)| !list.iter().any(|ip| allowed.contains(ip)))
+                .map(|(domain, _)| domain.clone())
+                .collect();
+            defer_ports(es, scope, family, &unscannable).await?;
+            if allowed.is_empty() {
+                continue;
+            }
+            let tx = client.transaction().await?;
+            if !scanner_available(
+                &tx,
+                family.as_str(),
+                PORT_PROFILE,
+                &plan,
+                &no_resolvers,
+                scope.owner_id,
             )
             .await?
-            .get(0);
-        insert_execution(&tx, id).await?;
-        tx.execute(
-            "INSERT INTO domain_scope_task (task_id, scope_id, stage, domains) VALUES ($1,$2,'port',$3)",
-            &[&id, &scope.id, &domains],
-        )
-        .await?;
-        system_audit(
-            &tx,
-            "domain_scope.port_task",
-            &task_id,
-            json!({"scope_id": scope.id, "addresses": targets.len()}),
-        )
-        .await?;
-        tx.commit().await?;
-        es.mark_domain_assets_pending(
-            scope.id,
-            &domains,
-            "port",
-            &task_id,
-            Utc::now() + ChronoDuration::hours(PENDING_HOURS * 4),
-        )
-        .await?;
-        defer_ports(es, &scope, &unscannable).await?;
-        slots -= 1;
+            {
+                continue;
+            }
+
+            let mut targets = BTreeSet::new();
+            let mut domains = Vec::new();
+            for (domain, list) in &due {
+                let own: Vec<&String> = list.iter().filter(|ip| allowed.contains(*ip)).collect();
+                if own.is_empty() {
+                    continue;
+                }
+                let fresh = own.iter().filter(|ip| !targets.contains(**ip)).count();
+                if targets.len() + fresh > batch && !targets.is_empty() {
+                    break;
+                }
+                targets.extend(own.into_iter().cloned());
+                domains.push(domain.clone());
+            }
+            let targets: Vec<String> = targets.into_iter().take(batch).collect();
+            let port = if scope.config.ports.is_empty() {
+                common_ports
+                    .clone()
+                    .filter(|ports| !ports.is_empty())
+                    .unwrap_or_else(|| DEFAULT_COMMON_SCAN_PORTS.to_owned())
+            } else {
+                scope.config.ports.clone()
+            };
+            let task_id = Uuid::now_v7().to_string();
+            let mut meta = metadata(scope, "port");
+            meta["domain_scope"]["domains"] = json!(domains.len());
+            let id: i32 = tx
+                .query_one(
+                    "INSERT INTO scan_task (
+                         user_id,task_id,task_initiator,task_target,task_port,scan_profile,scan_plan,
+                         address_family,task_source,generation_strategy,generation_metadata,remarks
+                     ) VALUES ($1,$2,'system',ARRAY(SELECT value::INET FROM unnest($3::TEXT[]) value),
+                               $4,$5,$6,$7,'automatic',$8,$9,$10)
+                     RETURNING id",
+                    &[
+                        &scope.owner_id,
+                        &task_id,
+                        &targets,
+                        &port,
+                        &PORT_PROFILE,
+                        &plan,
+                        &family.as_str(),
+                        &TASK_STRATEGY,
+                        &meta,
+                        &format!("域名发现范围「{}」端口扫描", scope.name),
+                    ],
+                )
+                .await?
+                .get(0);
+            insert_execution(&tx, id).await?;
+            tx.execute(
+                "INSERT INTO domain_scope_task (task_id, scope_id, stage, domains) VALUES ($1,$2,'port',$3)",
+                &[&id, &scope.id, &domains],
+            )
+            .await?;
+            system_audit(
+                &tx,
+                "domain_scope.port_task",
+                &task_id,
+                json!({"scope_id": scope.id, "addresses": targets.len()}),
+            )
+            .await?;
+            tx.commit().await?;
+            es.mark_domain_assets_pending(
+                scope.id,
+                &domains,
+                Some(family),
+                &task_id,
+                Utc::now() + ChronoDuration::hours(PENDING_HOURS * 4),
+            )
+            .await?;
+            slots -= 1;
+        }
     }
     Ok(())
 }
@@ -733,6 +748,7 @@ async fn refill_ports(
 async fn defer_ports(
     es: &ElasticsearchService,
     scope: &Scope,
+    family: PortScanFamily,
     domains: &[String],
 ) -> Result<(), Error> {
     if domains.is_empty() {
@@ -740,7 +756,7 @@ async fn defer_ports(
     }
     let next =
         Utc::now() + ChronoDuration::seconds(i64::from(scope.config.budget.port_refresh_seconds));
-    es.reconcile_domain_port_scans(scope.id, domains, false, next)
+    es.reconcile_domain_port_scans(scope.id, domains, family, false, next)
         .await?;
     Ok(())
 }
@@ -790,7 +806,7 @@ async fn reconcile(pool: &Pool, es: &ElasticsearchService) -> Result<(), Error> 
     let rows = client
         .query(
             "SELECT st.task_id, st.scope_id, st.stage, st.domains, st.module, st.depth, t.task_id AS public_task_id,
-                    t.task_status, t.task_create_time, s.config, s.owner_id
+                    t.task_status, t.task_create_time, t.address_family, s.config, s.owner_id
              FROM domain_scope_task st JOIN scan_task t ON t.id = st.task_id
              JOIN domain_scope s ON s.id = st.scope_id
              WHERE st.reconciled_at IS NULL AND t.task_status NOT IN ('pending','running')
@@ -840,7 +856,12 @@ async fn reconcile(pool: &Pool, es: &ElasticsearchService) -> Result<(), Error> 
             } else {
                 retry
             };
-            es.reconcile_domain_port_scans(scope, &domains, completed, next)
+            let family = if row.get::<_, &str>("address_family") == "ipv6" {
+                PortScanFamily::V6
+            } else {
+                PortScanFamily::V4
+            };
+            es.reconcile_domain_port_scans(scope, &domains, family, completed, next)
                 .await?;
         }
         client

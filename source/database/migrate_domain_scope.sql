@@ -49,6 +49,8 @@ ALTER TABLE domain_scope_task ADD CONSTRAINT domain_scope_task_stage_check
 CREATE INDEX IF NOT EXISTS domain_scope_task_pending_idx
     ON domain_scope_task (created_at) WHERE reconciled_at IS NULL;
 CREATE INDEX IF NOT EXISTS domain_scope_task_scope_idx ON domain_scope_task (scope_id, stage);
+CREATE INDEX IF NOT EXISTS domain_scope_task_latest_port_idx
+    ON domain_scope_task (created_at DESC, task_id DESC) WHERE stage = 'port';
 CREATE INDEX IF NOT EXISTS domain_scope_active_task_idx
     ON scan_task (task_kind, task_status, id)
     WHERE generation_strategy = 'domain_scope' AND task_status IN ('pending', 'running');
@@ -100,6 +102,38 @@ LANGUAGE SQL IMMUTABLE AS $$
         AND NOT EXISTS (SELECT 1 FROM jsonb_array_elements_text(policy->'excluded_cidrs') n WHERE ip <<= n::INET);
 $$;
 
+-- P1: roots found outside a scope. `auto_included`/`included` roots are also
+-- present in domain_scope.config.included_roots (which feeds the SQL guards).
+CREATE TABLE IF NOT EXISTS domain_related_root (
+    scope_id UUID NOT NULL REFERENCES domain_scope(id) ON DELETE CASCADE,
+    root TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending'
+        CHECK (status IN ('pending', 'auto_included', 'included', 'ignored', 'revoked')),
+    strong BOOLEAN NOT NULL DEFAULT FALSE,
+    depth SMALLINT NOT NULL DEFAULT 1,
+    passive_only BOOLEAN NOT NULL DEFAULT FALSE,
+    reasons JSONB NOT NULL DEFAULT '[]',
+    pending_reason TEXT,
+    decided_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+    decided_at TIMESTAMPTZ,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (scope_id, root)
+);
+CREATE INDEX IF NOT EXISTS domain_related_root_pending_idx
+    ON domain_related_root (scope_id, strong DESC, updated_at) WHERE status = 'pending';
+CREATE INDEX IF NOT EXISTS domain_related_root_auto_idx
+    ON domain_related_root (scope_id, decided_at) WHERE status = 'auto_included';
+
+CREATE OR REPLACE FUNCTION domain_scope_enum_name_allowed(scope UUID, candidate TEXT) RETURNS BOOLEAN
+LANGUAGE SQL STABLE AS $$
+    SELECT NOT EXISTS (
+        SELECT 1 FROM domain_related_root r
+        WHERE r.scope_id = scope AND r.status = 'auto_included' AND r.passive_only
+          AND (candidate = r.root OR right(candidate, length(r.root) + 1) = '.' || r.root)
+    );
+$$;
+
 -- A scope task stays valid only while its scope revision, mode and boundaries still allow it.
 CREATE OR REPLACE FUNCTION domain_scope_task_enabled(task scan_task) RETURNS BOOLEAN
 LANGUAGE SQL STABLE AS $$
@@ -121,14 +155,32 @@ LANGUAGE SQL STABLE AS $$
                    SELECT 1 FROM unnest(task.dns_targets) d
                    WHERE d !~ '\.(in-addr|ip6)\.arpa$' OR dns_domain_excluded(d)
                )
+           WHEN task.task_kind = 'dns' AND task.scan_profile = 'dns_enum' THEN
+               task.generation_metadata #>> '{domain_scope,stage}' = 'enum'
+               AND s.config->>'mode' <> 'paused'
+               AND COALESCE(s.config #>> '{active,authorized}', 'false') = 'true'
+               AND (task.generation_metadata #>> '{domain_scope,module}') IN ('bruteforce', 'permutation')
+               AND (s.config->'modules'->(task.generation_metadata #>> '{domain_scope,module}')->>'enabled') = 'true'
+               AND cardinality(task.dns_targets) > 0
+               AND NOT EXISTS (
+                   SELECT 1 FROM unnest(task.dns_targets) d
+                   WHERE NOT domain_scope_name_allowed(s.config, d)
+                      OR NOT domain_scope_enum_name_allowed(s.id, d)
+               )
+               AND NOT EXISTS (
+                   SELECT 1 FROM domain_related_root r
+                   WHERE r.scope_id=s.id AND r.status='auto_included' AND r.passive_only
+                     AND (
+                         (substring(r.root FROM position('.' IN r.root) + 1) = ANY(task.dns_targets)
+                          AND (task.scan_plan #> '{dns_enum,words}') ? split_part(r.root, '.', 1))
+                         OR EXISTS (
+                             SELECT 1 FROM jsonb_array_elements_text(COALESCE(task.scan_plan #> '{dns_enum,names}', '[]')) d
+                             WHERE d = r.root OR right(d, length(r.root) + 1) = '.' || r.root
+                         )
+                     )
+               )
            WHEN task.task_kind = 'dns' THEN
-               (s.config->>'mode' IN ('resolve', 'scan')
-                OR (task.generation_metadata #>> '{domain_scope,stage}' = 'enum'
-                    AND task.scan_profile = 'dns_enum'
-                    AND s.config->>'mode' <> 'paused'
-                    AND COALESCE(s.config #>> '{active,authorized}', 'false') = 'true'
-                    AND (COALESCE(s.config #>> '{modules,bruteforce,enabled}', 'false') = 'true'
-                         OR COALESCE(s.config #>> '{modules,permutation,enabled}', 'false') = 'true')))
+               s.config->>'mode' IN ('resolve', 'scan')
                AND cardinality(task.dns_targets) > 0
                AND NOT EXISTS (
                    SELECT 1 FROM unnest(task.dns_targets) d WHERE NOT domain_scope_name_allowed(s.config, d)
@@ -190,29 +242,6 @@ BEGIN
     END LOOP;
 END;
 $$;
-
--- P1: roots found outside a scope. `auto_included`/`included` roots are also
--- present in domain_scope.config.included_roots (which feeds the SQL guards).
-CREATE TABLE IF NOT EXISTS domain_related_root (
-    scope_id UUID NOT NULL REFERENCES domain_scope(id) ON DELETE CASCADE,
-    root TEXT NOT NULL,
-    status TEXT NOT NULL DEFAULT 'pending'
-        CHECK (status IN ('pending', 'auto_included', 'included', 'ignored', 'revoked')),
-    strong BOOLEAN NOT NULL DEFAULT FALSE,
-    depth SMALLINT NOT NULL DEFAULT 1,
-    passive_only BOOLEAN NOT NULL DEFAULT FALSE,
-    reasons JSONB NOT NULL DEFAULT '[]',
-    pending_reason TEXT,
-    decided_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
-    decided_at TIMESTAMPTZ,
-    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    PRIMARY KEY (scope_id, root)
-);
-CREATE INDEX IF NOT EXISTS domain_related_root_pending_idx
-    ON domain_related_root (scope_id, strong DESC, updated_at) WHERE status = 'pending';
-CREATE INDEX IF NOT EXISTS domain_related_root_auto_idx
-    ON domain_related_root (scope_id, decided_at) WHERE status = 'auto_included';
 
 DO $$
 DECLARE trigger_name TEXT := 'resource_changed_domain_related_roots';

@@ -2,7 +2,7 @@
 //! `domain_discovery` (plan §8). Read straight from PostgreSQL by the
 //! scheduler and module workers, so every instance sees a published revision
 //! without waiting for the in-memory snapshot refresh.
-use deadpool_postgres::Pool;
+use deadpool_postgres::{GenericClient, Pool};
 use serde::{Deserialize, Serialize};
 
 pub const NAMESPACE: &str = "domain_discovery";
@@ -89,20 +89,24 @@ pub(crate) async fn read(pool: &Pool) -> DomainDiscoveryConfig {
     let Ok(client) = pool.get().await else {
         return DomainDiscoveryConfig::default();
     };
-    client
+    read_from(&client).await.unwrap_or_default()
+}
+
+pub(crate) async fn read_from(
+    client: &impl GenericClient,
+) -> Result<DomainDiscoveryConfig, tokio_postgres::Error> {
+    Ok(client
         .query_opt(
             "SELECT document FROM runtime_configuration WHERE namespace=$1",
             &[&NAMESPACE],
         )
-        .await
-        .ok()
-        .flatten()
+        .await?
         .and_then(|row| {
             serde_json::from_value::<DomainDiscoveryConfig>(row.get(0))
                 .ok()
                 .filter(|config| config.validate().is_ok())
         })
-        .unwrap_or_default()
+        .unwrap_or_default())
 }
 
 #[cfg(test)]

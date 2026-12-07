@@ -8,7 +8,7 @@ use super::{
     MODULE_TLS_SAN, MODULE_WEB_HARVEST,
 };
 use crate::elasticsearch::ElasticsearchService;
-use deadpool_postgres::Pool;
+use deadpool_postgres::{GenericClient, Pool};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use uuid::Uuid;
@@ -19,9 +19,23 @@ const SUFFIX_CHUNK: usize = 64;
 
 /// The job seeds a module expands to: one crt.sh query per suffix, one
 /// inventory pass per scope.
-pub fn seeds(config: &ScopeConfig, module: &str) -> Vec<String> {
+pub fn seeds(config: &ScopeConfig, module: &str, passive_roots: &[String]) -> Vec<String> {
     match module {
-        MODULE_CT_CRTSH | MODULE_BRUTEFORCE => config.suffixes.iter().cloned().collect(),
+        MODULE_CT_CRTSH => config.suffixes.iter().cloned().collect(),
+        MODULE_BRUTEFORCE => config
+            .suffixes
+            .iter()
+            .filter(|suffix| allows_active_name(suffix, passive_roots))
+            .cloned()
+            .collect(),
+        MODULE_PERMUTATION
+            if !config
+                .suffixes
+                .iter()
+                .any(|suffix| allows_active_name(suffix, passive_roots)) =>
+        {
+            Vec::new()
+        }
         MODULE_FEDERATION => config
             .suffixes
             .iter()
@@ -39,6 +53,25 @@ pub fn seeds(config: &ScopeConfig, module: &str) -> Vec<String> {
         }
         _ => Vec::new(),
     }
+}
+
+pub(crate) async fn passive_roots(
+    client: &impl GenericClient,
+    scope: Uuid,
+) -> Result<Vec<String>, tokio_postgres::Error> {
+    Ok(client
+        .query(
+            "SELECT root FROM domain_related_root WHERE scope_id=$1 AND status='auto_included' AND passive_only",
+            &[&scope],
+        )
+        .await?
+        .iter()
+        .map(|row| row.get(0))
+        .collect())
+}
+
+pub(crate) fn allows_active_name(name: &str, passive_roots: &[String]) -> bool {
+    !passive_roots.iter().any(|root| within(name, root))
 }
 
 /// False when the module has nothing to work on for this scope/seed.
@@ -275,9 +308,26 @@ mod tests {
     #[test]
     fn seeds_expand_per_suffix_and_per_scope() {
         let config = config();
-        assert_eq!(seeds(&config, MODULE_CT_CRTSH), vec!["example.com"]);
-        assert_eq!(seeds(&config, MODULE_LOCAL_INVENTORY), vec![SCOPE_SEED]);
-        assert!(seeds(&config, "unknown").is_empty());
+        assert_eq!(seeds(&config, MODULE_CT_CRTSH, &[]), vec!["example.com"]);
+        assert_eq!(
+            seeds(&config, MODULE_LOCAL_INVENTORY, &[]),
+            vec![SCOPE_SEED]
+        );
+        assert!(seeds(&config, "unknown", &[]).is_empty());
+    }
+
+    #[test]
+    fn passive_roots_and_descendants_are_not_active_seeds() {
+        let mut config = config();
+        config.included_roots.extend([
+            "passive.example.net".into(),
+            "sub.passive.example.net".into(),
+        ]);
+        let config = config.normalize().unwrap();
+        let passive = vec!["passive.example.net".into()];
+        assert_eq!(seeds(&config, MODULE_BRUTEFORCE, &passive), ["example.com"]);
+        assert!(seeds(&config, MODULE_CT_CRTSH, &passive).contains(&passive[0]));
+        assert!(allows_active_name("notpassive.example.net", &passive));
     }
 
     #[test]

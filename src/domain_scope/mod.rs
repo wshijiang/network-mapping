@@ -57,6 +57,21 @@ pub const SOURCE_SEED: &str = "seed";
 pub const SOURCE_MANUAL: &str = "manual";
 pub const TASK_STRATEGY: &str = "domain_scope";
 
+#[derive(Clone, Copy)]
+pub(crate) enum PortScanFamily {
+    V4,
+    V6,
+}
+
+impl PortScanFamily {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::V4 => "ipv4",
+            Self::V6 => "ipv6",
+        }
+    }
+}
+
 /// Per-source confidence weights (plan §6.4); resolution adds 50 in the ES script.
 pub fn source_weights() -> Value {
     json!({

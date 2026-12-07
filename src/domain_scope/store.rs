@@ -352,9 +352,13 @@ pub(super) async fn run_now(
     };
     tx.query_one("SELECT pg_advisory_xact_lock(831918,0)", &[])
         .await?;
+    if !super::runtime::read_from(&tx).await?.enabled {
+        return Err(Error::status(StatusCode::CONFLICT, "discovery_paused"));
+    }
+    let passive_roots = super::modules::passive_roots(&tx, scope.id).await?;
     let mut queued = Vec::new();
     for module in modules {
-        for seed in super::modules::seeds(&scope.config, module) {
+        for seed in super::modules::seeds(&scope.config, module, &passive_roots) {
             if !super::modules::applicable(&scope.config, module, &seed) {
                 continue;
             }

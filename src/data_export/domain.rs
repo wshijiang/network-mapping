@@ -103,7 +103,7 @@ pub(crate) static CATALOG: &[DomainField] = &[
     DomainField {
         key: "cname",
         label: "CNAME",
-        extract: |v, _| list(v, "cname"),
+        extract: |v, _| text(v, "cname"),
     },
     DomainField {
         key: "in_authorized_network",
@@ -309,7 +309,7 @@ mod tests {
         let value = json!({
             "domain": "www.example.com", "sources": ["ct_crtsh", "seed"], "confidence": 70,
             "in_authorized_network": true, "addresses": ["203.0.113.5", "2001:db8::1"],
-            "first_seen_at": "2026-11-17T00:00:00Z", "scope_name": "主站"
+            "first_seen_at": "2026-11-17T00:00:00Z", "scope_name": "主站", "cname": "edge.example.net"
         });
         let cell = |key: &str| {
             let field = CATALOG.iter().find(|f| f.key == key).unwrap();
@@ -322,7 +322,7 @@ mod tests {
         assert_eq!(cell("addresses"), "203.0.113.5;2001:db8::1");
         assert_eq!(cell("first_seen_at"), "2026-11-17 08:00:00");
         assert_eq!(cell("last_resolved_at"), "");
-        assert_eq!(cell("cname"), "");
+        assert_eq!(cell("cname"), "edge.example.net");
         assert_eq!(cell("scope_name"), "主站");
     }
 

@@ -118,9 +118,13 @@ pub async fn execute(command: &DomainScopeCommand, pool: &Pool) -> CliResult {
             let tx = client.transaction().await?;
             tx.query_one("SELECT pg_advisory_xact_lock(831918,0)", &[])
                 .await?;
+            if !super::runtime::read_from(&tx).await?.enabled {
+                return Err("域名发现全局调度已暂停".into());
+            }
+            let passive_roots = super::modules::passive_roots(&tx, scope.id).await?;
             let mut queued = 0;
             for module in selected {
-                for seed in super::modules::seeds(&scope.config, module) {
+                for seed in super::modules::seeds(&scope.config, module, &passive_roots) {
                     if !super::modules::applicable(&scope.config, module, &seed) {
                         continue;
                     }
