@@ -555,6 +555,7 @@ Content-Type: application/json
   "took_ms": 42,
   "es_took_ms": 18,
   "es_wall_ms": 24,
+  "dns_took_ms": 6,
   "intel_took_ms": 4
 }
 ```
@@ -574,9 +575,10 @@ Elasticsearch 查询、情报标注、自动目标生成评估、联测合流与
 `has_endpoint(...)`/`domain` 条件的扩展解析查询。复合聚合分页与 DNS 记录检索可能发起多次
 Elasticsearch 请求。两者差值可近似反映服务端附加处理（情报标注、
 生成评估等）与网络往返开销。`es_wall_ms` 是主 Elasticsearch 调用的墙钟耗时
-（毫秒，含网络往返与响应解析）；`intel_took_ms` 是威胁情报标注的累计耗时
-（毫秒，含联测新增端点的补充标注）。搜索页在结果摘要中展示 `took_ms`，悬停
-「· 耗时」可见总耗时 / ES 服务端 / ES 往返 / 情报标注四行分解。旧版服务端
+（毫秒，含网络往返与响应解析）。`dns_took_ms` 是查询已有 DNS 记录的累计耗时，包含域名条件
+解析和结果域名查找。`intel_took_ms` 是威胁情报标注的累计耗时（毫秒，含联测新增端点的
+补充标注）。搜索页在结果摘要中展示 `took_ms`，悬停「· 耗时」可见总耗时、ES 服务端、ES 往返、
+DNS耗时和情报标注。旧版服务端
 不返回这些字段，前端自动隐藏或回退单行展示。
 
 ### 8.3 语法错误
@@ -674,7 +676,8 @@ Content-Type: application/json
   },
   "took_ms": 18,
   "es_took_ms": 7,
-  "es_wall_ms": 16
+  "es_wall_ms": 16,
+  "dns_took_ms": 4
 }
 ```
 
@@ -685,8 +688,8 @@ Content-Type: application/json
 `count_error_upper_bound` 大于 0 时，已知分组的排名和计数可能近似。
 
 `took_ms` 是服务端处理统计请求的总耗时，`es_took_ms` 是 Elasticsearch 自报的耗时，
-`es_wall_ms` 是 Elasticsearch 查询路径的墙钟耗时，三项均以毫秒计。涉及
-`has_endpoint` 或域名条件时，Elasticsearch 耗时包含条件扩展。
+`es_wall_ms` 是 Elasticsearch 查询路径的墙钟耗时，`dns_took_ms` 是域名条件解析所用的
+DNS 记录查询耗时。各项均以毫秒计。涉及 `has_endpoint` 或域名条件时，Elasticsearch 耗时包含条件扩展。
 
 请求参数无效返回 HTTP `400`。语法错误沿用 [语法错误响应](#83-语法错误)，含 UTF-16
 位置。索引不可用、查询超时或分片失败返回 HTTP `503`，不返回部分结果。
