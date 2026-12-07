@@ -741,6 +741,7 @@ pub async fn run(args: Clis) -> io::Result<()> {
             system_maintenance_state.clone(),
             ser_con.encrypt_key.clone(),
             network_proxy.clone(),
+            config.federation.enabled,
         ),
     );
     background.spawn(

@@ -11,13 +11,20 @@ pub(crate) async fn run(
     maintenance: actix_web::web::Data<SystemMaintenanceState>,
     encryption_key: String,
     network_proxy: GlobalProxyState,
+    federation_enabled: bool,
 ) {
     loop {
         if !maintenance.snapshot().await.enabled
             && es.enabled()
-            && process_one(&pool, &es, &encryption_key, &network_proxy)
-                .await
-                .is_err()
+            && process_one(
+                &pool,
+                &es,
+                &encryption_key,
+                &network_proxy,
+                federation_enabled,
+            )
+            .await
+            .is_err()
         {
             tracing::warn!(
                 event = "DomainDiscoveryWorkerFailed",
@@ -32,6 +39,7 @@ pub(super) async fn process_one(
     es: &ElasticsearchService,
     encryption_key: &str,
     network_proxy: &GlobalProxyState,
+    federation_enabled: bool,
 ) -> Result<bool> {
     let mut c = pool.get().await?;
     let tx = c.transaction().await?;
@@ -79,6 +87,80 @@ pub(super) async fn process_one(
         None => None,
     };
     if let Some((scope_id, config, scope_owner)) = &scope
+        && module.as_deref() == Some(crate::domain_scope::MODULE_FEDERATION)
+    {
+        use crate::domain_scope::{MODULE_FEDERATION, modules};
+        use crate::federation::domain::{Options, Seed, collect_domains};
+
+        if !modules::applicable(config, MODULE_FEDERATION, &seed) {
+            fail(pool, id, token, "scope_changed").await?;
+            return Ok(true);
+        }
+        if !federation_enabled {
+            finish_module(pool, id, token, &json!({"skipped": "federation_disabled"})).await?;
+            return Ok(true);
+        }
+        if !module_claim_active(pool, id, token).await? {
+            return Ok(true);
+        }
+        let target = seed.parse().map_or(Seed::Domain(&seed), Seed::Network);
+        let result = collect_domains(
+            pool,
+            encryption_key,
+            network_proxy,
+            &target,
+            &Options {
+                reserve: i64::from(config.federation.quota_reserve),
+                max_pages: config.federation.max_pages_per_source,
+                max_names: limits.discovery_names,
+                excluded_networks: &config.excluded_cidrs,
+            },
+        )
+        .await;
+        let collection = match result {
+            Ok(collection) => collection,
+            Err(_) => {
+                retry(pool, id, token, "federation_unavailable").await?;
+                return Ok(true);
+            }
+        };
+        if !module_claim_active(pool, id, token).await? {
+            return Ok(true);
+        }
+        let sources = collection.sources;
+        let scope_is_network = matches!(target, Seed::Network(_));
+        match modules::store_names(
+            pool,
+            es,
+            *scope_id,
+            *scope_owner,
+            config,
+            collection.names.into_iter().collect(),
+            MODULE_FEDERATION,
+            scope_is_network,
+        )
+        .await
+        {
+            Ok((stored, created)) => {
+                let partial = sources
+                    .iter()
+                    .any(|source| matches!(source["status"].as_str(), Some("error" | "partial")));
+                let summary = json!({
+                    "domains": stored, "new_domains": created, "fetched": collection.fetched,
+                    "sources": sources, "quota_reserve": config.federation.quota_reserve,
+                    "partial": partial, "truncated": collection.truncated,
+                    "skipped": sources.is_empty().then_some("no_federation_source"),
+                });
+                finish_module(pool, id, token, &summary).await?;
+            }
+            Err(error) => {
+                tracing::warn!(event = "DomainFederationStoreFailed", %error, "联测域名资产写入失败");
+                fail(pool, id, token, "federation_store_failed").await?;
+            }
+        }
+        return Ok(true);
+    }
+    if let Some((scope_id, config, scope_owner)) = &scope
         && let Some(module) = module
             .as_deref()
             .filter(|module| crate::domain_scope::FEEDBACK_MODULES.contains(module))
@@ -96,17 +178,7 @@ pub(super) async fn process_one(
         )
         .await
         {
-            Ok(summary) => {
-                let state = if summary["truncated"] == true {
-                    "partial"
-                } else {
-                    "succeeded"
-                };
-                pool.get().await?.execute(
-                    "UPDATE domain_discovery_job SET status=$3,summary=$4,last_error=NULL,claim_token=NULL,lease_until=NULL,updated_at=NOW() WHERE id=$1 AND claim_token=$2 AND status='running' AND lease_until>NOW() AND domain_scope_job_active(scope_id, scope_revision)",
-                    &[&id, &token, &state, &summary],
-                ).await?;
-            }
+            Ok(summary) => finish_module(pool, id, token, &summary).await?,
             Err(error) => {
                 tracing::warn!(event = "DomainFeedbackFailed", %error, module, "域名回流模块稍后重试");
                 retry(pool, id, token, "feedback_failed").await?;
@@ -329,6 +401,26 @@ pub(super) async fn process_one(
     }
     Ok(true)
 }
+async fn module_claim_active(pool: &Pool, id: Uuid, token: Uuid) -> Result<bool> {
+    Ok(pool.get().await?.query_one(
+        "SELECT EXISTS(SELECT 1 FROM domain_discovery_job WHERE id=$1 AND claim_token=$2 AND status='running' AND lease_until>NOW() AND domain_scope_job_active(scope_id, scope_revision))",
+        &[&id, &token],
+    ).await?.get(0))
+}
+
+async fn finish_module(pool: &Pool, id: Uuid, token: Uuid, summary: &Value) -> Result<()> {
+    let state = if summary["truncated"] == true || summary["partial"] == true {
+        "partial"
+    } else {
+        "succeeded"
+    };
+    pool.get().await?.execute(
+        "UPDATE domain_discovery_job SET status=$3,summary=$4,last_error=NULL,claim_token=NULL,lease_until=NULL,updated_at=NOW() WHERE id=$1 AND claim_token=$2 AND status='running' AND lease_until>NOW() AND domain_scope_job_active(scope_id, scope_revision)",
+        &[&id, &token, &state, summary],
+    ).await?;
+    Ok(())
+}
+
 async fn fail(pool: &Pool, id: Uuid, token: Uuid, reason: &'static str) -> Result<()> {
     pool.get().await?.execute("UPDATE domain_discovery_job SET status='failed',last_error=$3,claim_token=NULL,lease_until=NULL,updated_at=NOW() WHERE id=$1 AND claim_token=$2 AND status='running' AND lease_until>NOW()", &[&id,&token,&reason]).await?;
     Ok(())

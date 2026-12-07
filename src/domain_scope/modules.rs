@@ -3,9 +3,9 @@
 //! local DNS record index. Results become ES assets via [`store_names`].
 use super::config::{ScopeConfig, within};
 use super::{
-    AssetUpsert, MODULE_BRUTEFORCE, MODULE_CT_CRTSH, MODULE_DNS_GRAPH, MODULE_INVENTORY_QUERY,
-    MODULE_LOCAL_INVENTORY, MODULE_PERMUTATION, MODULE_REVERSE_PTR, MODULE_TLS_SAN,
-    MODULE_WEB_HARVEST,
+    AssetUpsert, MODULE_BRUTEFORCE, MODULE_CT_CRTSH, MODULE_DNS_GRAPH, MODULE_FEDERATION,
+    MODULE_INVENTORY_QUERY, MODULE_LOCAL_INVENTORY, MODULE_PERMUTATION, MODULE_REVERSE_PTR,
+    MODULE_TLS_SAN, MODULE_WEB_HARVEST,
 };
 use crate::elasticsearch::ElasticsearchService;
 use deadpool_postgres::Pool;
@@ -22,6 +22,12 @@ const SUFFIX_CHUNK: usize = 64;
 pub fn seeds(config: &ScopeConfig, module: &str) -> Vec<String> {
     match module {
         MODULE_CT_CRTSH | MODULE_BRUTEFORCE => config.suffixes.iter().cloned().collect(),
+        MODULE_FEDERATION => config
+            .suffixes
+            .iter()
+            .cloned()
+            .chain(config.networks.iter().map(ToString::to_string))
+            .collect(),
         MODULE_LOCAL_INVENTORY
         | MODULE_DNS_GRAPH
         | MODULE_TLS_SAN
@@ -38,6 +44,13 @@ pub fn seeds(config: &ScopeConfig, module: &str) -> Vec<String> {
 /// False when the module has nothing to work on for this scope/seed.
 pub fn applicable(config: &ScopeConfig, module: &str, seed: &str) -> bool {
     match module {
+        MODULE_FEDERATION => {
+            config.modules.federation.enabled
+                && (config.suffixes.contains(seed)
+                    || seed
+                        .parse()
+                        .is_ok_and(|network| config.networks.contains(&network)))
+        }
         MODULE_LOCAL_INVENTORY => {
             seed != SCOPE_SEED || !(config.suffixes.is_empty() && config.networks.is_empty())
         }

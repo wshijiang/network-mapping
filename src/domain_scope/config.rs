@@ -65,6 +65,7 @@ pub struct Modules {
     pub tls_san: ModuleSchedule,
     pub web_harvest: ModuleSchedule,
     pub inventory_query: ModuleSchedule,
+    pub federation: ModuleSchedule,
     /// Active modules stay off until the scope owner confirms authorization.
     pub bruteforce: ModuleSchedule,
     pub permutation: ModuleSchedule,
@@ -85,6 +86,10 @@ impl Default for Modules {
             tls_san: ModuleSchedule::default(),
             web_harvest: ModuleSchedule::default(),
             inventory_query: ModuleSchedule::default(),
+            federation: ModuleSchedule {
+                enabled: false,
+                ..ModuleSchedule::default()
+            },
             bruteforce: active.clone(),
             permutation: active.clone(),
             reverse_ptr: active,
@@ -126,6 +131,7 @@ impl Modules {
             super::MODULE_TLS_SAN => Some(&self.tls_san),
             super::MODULE_WEB_HARVEST => Some(&self.web_harvest),
             super::MODULE_INVENTORY_QUERY => Some(&self.inventory_query),
+            super::MODULE_FEDERATION => Some(&self.federation),
             super::MODULE_BRUTEFORCE => Some(&self.bruteforce),
             super::MODULE_PERMUTATION => Some(&self.permutation),
             super::MODULE_REVERSE_PTR => Some(&self.reverse_ptr),
@@ -188,6 +194,23 @@ pub struct ScopeConfig {
     pub max_auto_roots_per_day: u32,
     pub budget: Budget,
     pub active: ActiveEnumeration,
+    pub federation: FederationBudget,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct FederationBudget {
+    pub quota_reserve: u32,
+    pub max_pages_per_source: u32,
+}
+
+impl Default for FederationBudget {
+    fn default() -> Self {
+        Self {
+            quota_reserve: 100,
+            max_pages_per_source: 3,
+        }
+    }
 }
 
 impl Default for ScopeConfig {
@@ -210,6 +233,7 @@ impl Default for ScopeConfig {
             max_auto_roots_per_day: DEFAULT_AUTO_ROOTS_PER_DAY,
             budget: Budget::default(),
             active: ActiveEnumeration::default(),
+            federation: FederationBudget::default(),
         }
     }
 }
@@ -323,6 +347,7 @@ impl ScopeConfig {
             ("证书 SAN", &self.modules.tls_san),
             ("网页链接", &self.modules.web_harvest),
             ("资产查询", &self.modules.inventory_query),
+            ("联测平台", &self.modules.federation),
             ("字典爆破", &self.modules.bruteforce),
             ("变异组合", &self.modules.permutation),
             ("PTR 反查", &self.modules.reverse_ptr),
@@ -330,6 +355,12 @@ impl ScopeConfig {
             if !in_range(schedule.interval_seconds, 300, 2_592_000) {
                 return Err(format!("{name}模块的运行周期须为 300～2592000 秒"));
             }
+        }
+        if !in_range(self.federation.quota_reserve, 0, 1_000_000) {
+            return Err("联测平台额度保留阈值须为 0～1000000".into());
+        }
+        if !in_range(self.federation.max_pages_per_source, 1, 10) {
+            return Err("联测平台每数据源最大页数须为 1～10".into());
         }
         if !in_range(self.active.qps, 1, 1_000)
             || !in_range(self.active.max_queries_per_run, 1, 1_000_000)

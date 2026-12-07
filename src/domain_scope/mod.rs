@@ -28,16 +28,18 @@ pub const MODULE_DNS_GRAPH: &str = "dns_graph";
 pub const MODULE_TLS_SAN: &str = "tls_san";
 pub const MODULE_WEB_HARVEST: &str = "web_harvest";
 pub const MODULE_INVENTORY_QUERY: &str = "inventory_query";
+pub const MODULE_FEDERATION: &str = "federation";
 pub const MODULE_BRUTEFORCE: &str = "bruteforce";
 pub const MODULE_PERMUTATION: &str = "permutation";
 pub const MODULE_REVERSE_PTR: &str = "reverse_ptr";
-pub const MODULES: [&str; 9] = [
+pub const MODULES: [&str; 10] = [
     MODULE_CT_CRTSH,
     MODULE_LOCAL_INVENTORY,
     MODULE_DNS_GRAPH,
     MODULE_TLS_SAN,
     MODULE_WEB_HARVEST,
     MODULE_INVENTORY_QUERY,
+    MODULE_FEDERATION,
     MODULE_BRUTEFORCE,
     MODULE_PERMUTATION,
     MODULE_REVERSE_PTR,
@@ -60,7 +62,7 @@ pub const TASK_STRATEGY: &str = "domain_scope";
 pub fn source_weights() -> Value {
     json!({
         SOURCE_SEED: 50, SOURCE_MANUAL: 40, MODULE_CT_CRTSH: 40, MODULE_LOCAL_INVENTORY: 30,
-        "federation": 40, "inventory_query": 50, "dns_graph": 30, "tls_san": 30, SOURCE_RELATED_ROOT: 30, "web_harvest": 30,
+        MODULE_FEDERATION: 40, "inventory_query": 50, "dns_graph": 30, "tls_san": 30, SOURCE_RELATED_ROOT: 30, "web_harvest": 30,
         "axfr": 60, "reverse_ptr": 30, "bruteforce": 0, "permutation": 0, "ptr": 0,
     })
 }
