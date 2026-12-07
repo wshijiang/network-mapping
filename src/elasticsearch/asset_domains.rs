@@ -223,6 +223,17 @@ mod tests {
                 assert_eq!(own[&"2001:db8::1".parse::<IpAddr>().unwrap()], ["v6.example.com"]);
                 let all = service.associated_domains(&pool, addresses, None, 8).await.unwrap();
                 assert_eq!(all[&"192.0.2.1".parse::<IpAddr>().unwrap()], ["other.example.com", "own.example.com"]);
+
+                let mut es_took_ms = 0;
+                let ip_filter = json!({"term": {"ip": "192.0.2.1"}});
+                let (filter, dns_elapsed) = service.resolve_search_filter("user", 7, ip_filter.clone(), &mut es_took_ms).await.unwrap();
+                assert_eq!(filter, ip_filter);
+                assert_eq!(dns_elapsed, Duration::ZERO);
+
+                let domain_filter = json!({"network_mapping_domain": {"operator": "eq", "values": ["own.example.com"]}});
+                let (filter, dns_elapsed) = service.resolve_search_filter("user", 7, domain_filter, &mut es_took_ms).await.unwrap();
+                assert_eq!(filter, json!({"terms": {"ip": ["192.0.2.1"]}}));
+                assert!(!dns_elapsed.is_zero());
             }
         }).await;
         admin
