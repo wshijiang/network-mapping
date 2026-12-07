@@ -422,6 +422,9 @@ impl Access {
         {
             return self.allows(ReadResults);
         }
+        if *method == Method::GET && path == "/api/config/scan" {
+            return self.allows(CreateScan);
+        }
         if read && resource_route(path, "/api/task/", "/export") {
             return self.allows(ExportResults);
         }
@@ -783,6 +786,7 @@ mod tests {
         assert!(!reader.allows_route(&Method::POST, &format!("/api/task/{task}/events")));
         assert!(!reader.allows_route(&Method::GET, "/api/data-import/tasks/events"));
         assert!(!reader.allows_route(&Method::GET, "/api/reports/events"));
+        assert!(!reader.allows_route(&Method::GET, "/api/config/scan"));
         assert!(!reader.allows_route(&Method::GET, "/api/task/invalid/events"));
     }
 
@@ -805,6 +809,8 @@ mod tests {
             assert!(!legacy.allows_route(&Method::POST, path));
             assert!(scoped.allows_route(&Method::POST, path));
         }
+        assert!(scoped.allows_route(&Method::GET, "/api/config/scan"));
+        assert!(!scoped.allows_route(&Method::POST, "/api/config/scan"));
         assert!(legacy.allows_route(&Method::GET, "/api/task/all"));
     }
 

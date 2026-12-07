@@ -4,6 +4,8 @@
 
 ## 未发布
 
+- **下线旧版自动域名发现** 移除旧调度和兼容入口，提供事务性 SQL 脚本清理旧配置键、函数和表。[下线步骤](DOMAIN_DISCOVERY.md#旧版配置下线)
+
 - **域名发现 v2：PTR 反查 `reverse_ptr`** 新增主动模块：对网段种子逐址反向解析（需扫描端含 `dns_enum` 的 `ptr` 模式），命中主机名入库为资产，范围外根域按强关系交由纳入策略；任务目标限定为反向区。字典爆破与变异组合仍要求至少一个根域，PTR 反查要求至少一个网段种子。[说明](DOMAIN_DISCOVERY.md)
 
 - **域名发现 v2：资产查询种子 `inventory_query`** 范围新增 `inventory_queries` 种子（搜索语句，保存时校验）与同名模块：以所有者数据可见性执行搜索，读取命中端点证书名称，范围内入库为资产，范围外可注册域按强关系交由纳入策略处理。允许仅配置资产查询的范围。[说明](DOMAIN_DISCOVERY.md)
@@ -24,7 +26,29 @@
 
 - **域名发现 v2：被动回流与关联根域自动纳入** 新增 `dns_graph`（CNAME/NS/MX/SRV/SOA/HTTPS/SPF 引用）与 `tls_san`（范围网段内证书名称）模块，把本地数据中的名字回流为范围资产（带深度与置信度）或关联根域。强关系根域按范围策略（默认 `auto`）在共享基础设施排除表、公共后缀（私有后缀不计）、深度与每日配额护栏下自动纳入；纳入不提升范围修订，撤销提升修订并排除该后缀资产。新增关联根域列表/纳入/忽略/撤销接口。[说明](DOMAIN_DISCOVERY.md#被动回流与关联根域)
 
-- **域名发现 v2：发现范围与域名资产** 新增发现范围（PostgreSQL 控制面：种子、边界、模块、预算与修订）和以 Elasticsearch 为权威存储的域名资产索引（`{dns_record_index}-domain-asset-v1`，按范围与域名去重，脚本化合并来源、首次/最近发现与置信度，不设总量上限）。证书透明度与本地资产库作为模块复用现有作业租约；调度器按到期资产生成 DNS 解析与授权网段内端口扫描任务，完成后回写解析状态。新增范围 CRUD、立即运行、运行记录、概览聚合、资产检索（查询语法）、导入与重新解析接口及资源级 SSE。可见性复用 `search_all_data` / `read_all_assets`。启动时一次性把旧版 `automatic_target.domain_discovery` 规则迁移为范围并导入既有候选，旧配置改为只读，旧 SQL 与表保留一个版本供在途任务完成。[说明与接口](DOMAIN_DISCOVERY.md#发现范围v2)
+- **域名发现 v2：发现范围与域名资产** 新增发现范围（PostgreSQL 控制面：种子、边界、模块、预算与修订）和以 Elasticsearch 为权威存储的域名资产索引（`{dns_record_index}-domain-asset-v1`，按范围与域名去重，脚本化合并来源、首次/最近发现与置信度，不设总量上限）。证书透明度与本地资产库作为模块复用现有作业租约；调度器按到期资产生成 DNS 解析与授权网段内端口扫描任务，完成后回写解析状态。新增范围 CRUD、立即运行、运行记录、概览聚合、资产检索（查询语法）、导入与重新解析接口及资源级 SSE。可见性复用 `search_all_data` / `read_all_assets`。[说明与接口](DOMAIN_DISCOVERY.md#发现范围v2)
+
+- **C2 产品规则 v12** 新增 Pupy RAT 历史叶证书和 WithSecure C3 Web Controller 管理页。内置目录现有 24 个 C2 产品候选，沿用既有观察和「疑似」状态。[使用范围与升级](SERVICE_PRODUCT_RULES.md#本次扩充的内置规则)
+
+- **扩展传输协议任务** UDP 默认协议增加 `quic`、`dtls`、`tftp`。服务端支持 Elasticsearch 兼容 Transport 定向盘点，为支持 38 个候选的节点更新系统默认探测预算。[部署说明](SERVICE_PROTOCOLS.md)
+
+- **HTTP/3 UDP 任务** 默认候选加入 `http3`，预览与调度检查节点能力。包含 HTTP/3 的 UDP 任务可配置 TLS 服务名和公开 CA。[任务说明](SERVICE_PROTOCOLS.md#udp-主动任务)
+
+- **服务识别默认配置** TCP 自动候选预算和配置上限更新为 37，单次探测默认 10 秒。未被管理员修改的既有默认配置按节点能力更新并写入配置历史。[使用与升级](SERVICE_PROTOCOLS.md#tcp-任务)
+
+- **扩展服务盘点** 创建、预览及调度纳入新增 UDP 默认候选 SNMPv3、CoAP、RPCbind v4 与 SQL Browser，并支持 TCP 盘点中的 TDS 和 RPCbind。[协议矩阵](SERVICE_PROTOCOLS.md#支持矩阵)
+
+- **UDP 任务使用说明** 补充协议顺序及首个匹配的行为。升级配套扫描节点后，每个 UDP 端点确认首个服务即结束该端点的探测。[任务说明](SERVICE_PROTOCOLS.md#udp-主动任务)
+
+- **LDAP 与 AMQP 资产盘点** 预览和创建支持显式选择 LDAP、LDAPS、AMQP 和 AMQPS，并按节点能力、明确 TCP 端口和探测预算调度。[任务示例](SERVICE_PROTOCOLS.md#tcp-任务)
+
+- **OpenSearch REST 技术栈** Web 规则修订 8 从已有 HTTP/HTTPS 响应识别 OpenSearch，支持 `tech = opensearch` 和版本查询。[识别与历史回填](WEB_DETECTION.md#elasticsearch-与-opensearch-rest)
+
+- **NTP 与 STUN UDP 任务** 创建和预览允许显式选择 `ntp`、`stun`，按节点声明的协议和探测预算调度。[任务示例与升级顺序](SERVICE_PROTOCOLS.md#udp-主动任务)
+
+- **技术栈规则修订 9** 新增 Spring Boot Actuator、MediaWiki、Discourse、Moodle、Keycloak、Phoenix LiveView、Blazor、HAProxy Stats、Traefik Dashboard、Shiny、JupyterHub 和 FastAPI 默认文档页识别。内置目录现有 149 条规则、113 种技术，升级后分批重算历史服务响应。[识别目录与查询](WEB_TECHNOLOGY_CATALOG.md#本次新增技术)
+
+- **技术栈使用说明** 补充服务端异步识别、历史证据回填、网页资产检索和端口证据入口的当前行为。[技术栈识别](WEB_DETECTION.md)
 
 - **SSE 状态一致性** 维护任务计数在执行实例的运行状态或维护保留状态变化时推送更新，覆盖父任务汇总未变化的场景。规则管理查询在返回前加载对应已发布规则，跨实例仅更新新数据的发布也会立即显示当前加载版本；版本与摘要未变化时继续使用轻量查询。[部署说明](DEPLOYMENT.md#资源状态实时更新sse)
 

@@ -81,6 +81,76 @@ fn elasticsearch_rejects_unrelated_json_opensearch_and_conflicting_product_heade
 }
 
 #[test]
+fn opensearch_replays_only_complete_nonconflicting_http_evidence() {
+    let body = json!({
+        "name": "PRIVATE",
+        "cluster_name": "PRIVATE",
+        "version": {
+            "distribution": "opensearch",
+            "number": "3.2.0",
+            "lucene_version": "9.10.0",
+            "build_hash": "abc123def456"
+        },
+        "tagline": "The OpenSearch Project: https://opensearch.org/"
+    });
+    let inspect = |module: &str, status: u16, headers: Value, body: &Value, truncated: bool| {
+        infer(
+            Some(module),
+            None,
+            Some(
+                &json!({"schema_version":2,"evidence":[{"module":module,"result":{
+                    "response":{"headers":headers,"status_code":status,
+                        "body":body.to_string(),"body_truncated":truncated}
+                }}]}),
+            ),
+            9200,
+            1000,
+            Some("index/observation"),
+        )
+    };
+    let json_header = json!({"content-type": "application/json"});
+    for module in ["http", "https"] {
+        let web = inspect(module, 200, json_header.clone(), &body, false);
+        let [tech] = web.technologies.as_slice() else {
+            panic!("expected one OpenSearch identification");
+        };
+        assert_eq!(tech.id, "opensearch");
+        assert_eq!(tech.version.as_deref(), Some("3.2.0"));
+        assert_eq!(
+            tech.evidence[0].observation_ref.as_deref(),
+            Some("index/observation")
+        );
+        assert!(!serde_json::to_string(&web).unwrap().contains("PRIVATE"));
+    }
+    for (module, status, headers, truncated) in [
+        ("tls", 200, json_header.clone(), false),
+        ("https", 401, json_header.clone(), false),
+        ("https", 200, json_header.clone(), true),
+        ("https", 200, json!({"content-type":"text/html"}), false),
+        (
+            "https",
+            200,
+            json!({"content-type":"application/json",
+            "x-elastic-product":"Elasticsearch"}),
+            false,
+        ),
+    ] {
+        assert!(
+            inspect(module, status, headers, &body, truncated)
+                .technologies
+                .is_empty()
+        );
+    }
+    let mut derivative = body;
+    derivative["version"]["distribution"] = json!("fork");
+    assert!(
+        inspect("https", 200, json_header, &derivative, false)
+            .technologies
+            .is_empty()
+    );
+}
+
+#[test]
 fn elasticsearch_auth_headers_do_not_guess_versions_and_truncation_is_explicit() {
     for status in [401, 403] {
         let web = infer(
@@ -422,12 +492,167 @@ fn identify(headers: Value, body: &str) -> WebInference {
         Some("https"),
         None,
         Some(
-            &json!({"schema_version":2,"evidence":[{"module":"https","result":{"response":{"headers":headers,"body":body}}}]}),
+            &json!({"schema_version":2,"evidence":[{"module":"https","result":{"response":{"headers":headers,"body":body,"status_code":200}}}]}),
         ),
         8443,
         1000,
         Some("index/observation"),
     )
+}
+
+#[test]
+fn expanded_catalog_rejects_ambiguous_html_markers() {
+    for (technology, body) in [
+        (
+            "mediawiki",
+            r#"<meta name="generator" content="MediaWiki-compatible 1.43.3">"#,
+        ),
+        (
+            "discourse",
+            r#"<meta name="generator" content="Discourse plugin 3.5.0">"#,
+        ),
+        (
+            "moodle",
+            r#"<form id="login" action="/login/index.php"><input type="hidden" name="logintoken"></form>"#,
+        ),
+        (
+            "keycloak",
+            r#"<script src="/generic/passwordVisibility.js"></script><form id="kc-form-login" method="post" action="/login"></form>"#,
+        ),
+        (
+            "phoenix-liveview",
+            r#"<div data-phx-main="true" data-phx-session=""></div>"#,
+        ),
+        (
+            "blazor",
+            r#"<script src="/generic.js?src=/_framework/blazor.web.js"></script>"#,
+        ),
+        (
+            "haproxy-stats",
+            "<title>Statistics Report for HAProxy</title>",
+        ),
+        (
+            "traefik-dashboard",
+            r#"<title>Traefik Proxy</title><meta name="description" content="Traefik Proxy">"#,
+        ),
+        (
+            "shiny",
+            r#"<script src="/shared/shiny.min.js"></script><div class="generic-input"></div>"#,
+        ),
+        (
+            "jupyterhub",
+            r#"<meta name="description" content="JupyterLab"><div id="jupyterhub-logo"><img src="/logo.png"></div>"#,
+        ),
+        (
+            "fastapi",
+            r#"<title>FastAPI - Swagger UI</title><div id="swagger-ui"></div><link rel="shortcut icon" href="https://example.invalid/img/favicon.png">"#,
+        ),
+    ] {
+        let web = identify(json!({}), body);
+        assert!(
+            !web.technologies.iter().any(|tech| tech.id == technology),
+            "{technology}"
+        );
+    }
+}
+
+#[test]
+fn catalog_http_conditions_remain_response_scoped() {
+    let web = infer(
+        Some("https"),
+        None,
+        Some(&json!({"schema_version": 2, "evidence": [
+            {"module": "http", "result": {"response": {"headers": {}, "body":
+                r#"<script src="/auth/resources/build/login/keycloak/js/passwordVisibility.js"></script>"#}}},
+            {"module": "https", "result": {"response": {"headers": {}, "body":
+                r#"<form id="kc-form-login" method="post" action="/login"></form>"#}}}
+        ]})),
+        443,
+        1000,
+        None,
+    );
+    assert!(web.technologies.is_empty());
+}
+
+#[test]
+fn new_json_rules_require_unambiguous_complete_protocol_evidence() {
+    let fixtures: Vec<TechnologyFixture> =
+        serde_json::from_str(include_str!("fixtures.json")).unwrap();
+    for id in ["opensearch", "spring-boot-actuator"] {
+        let fixture = fixtures.iter().find(|item| item.id == id).unwrap();
+        for headers in [
+            json!({"content-type": "text/html"}),
+            json!({"content-type": [fixture.headers["content-type"], "text/html"]}),
+        ] {
+            assert!(
+                identify(headers, &fixture.body).technologies.is_empty(),
+                "{id}"
+            );
+        }
+        assert!(
+            identify(
+                fixture.headers.clone(),
+                &fixture.body[..fixture.body.len() - 1]
+            )
+            .technologies
+            .is_empty()
+        );
+        let web = infer(
+            Some("https"),
+            None,
+            Some(
+                &json!({"schema_version": 2, "evidence": [{"module": "https", "result":
+                {"response": {"headers": fixture.headers, "body": fixture.body, "status_code": 200, "body_truncated": true}}}]}),
+            ),
+            443,
+            1000,
+            None,
+        );
+        assert!(web.technologies.is_empty(), "{id}");
+        assert_eq!(web.status, "partial");
+    }
+
+    let opensearch = fixtures
+        .iter()
+        .find(|item| item.id == "opensearch")
+        .unwrap();
+    let web = identify(
+        json!({"content-type": "application/json", "x-elastic-product":"Elasticsearch"}),
+        &opensearch.body,
+    );
+    assert!(web.technologies.is_empty());
+    assert!(
+        identify(
+            opensearch.headers.clone(),
+            &opensearch.body.replace(
+                "\"distribution\":",
+                "\"distribution\":\"elasticsearch\",\"distribution\":"
+            )
+        )
+        .technologies
+        .is_empty()
+    );
+
+    let actuator = fixtures
+        .iter()
+        .find(|item| item.id == "spring-boot-actuator")
+        .unwrap();
+    for body in [
+        actuator.body.replace(
+            "PRIVATE.example/actuator/health",
+            "other.example/actuator/health",
+        ),
+        actuator
+            .body
+            .replace("/actuator/health", "/actuator-other/health"),
+        r#"{"status":"UP"}"#.into(),
+    ] {
+        assert!(
+            identify(actuator.headers.clone(), &body)
+                .technologies
+                .is_empty()
+        );
+    }
 }
 
 #[test]

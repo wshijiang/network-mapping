@@ -55,9 +55,11 @@
 
 所有者管理自己的范围（需 `allows_automatic_scan`，即管理员或旧版普通用户）；解析/扫描模式保存与生成任务时均校验扫描授权。`search_all_data` 可查看全部范围与资产列表，`read_all_assets` 可查看他人范围的资产详情，修改他人范围仅限管理员。受限用户在具备 `read_results` 时可只读访问。
 
-### 迁移（两个版本下线）
+### 旧版配置下线
 
-启动后调度器一次性导入旧配置：每条根域规则生成一个范围（`legacy_key=roots:<root>`），自动枚举生成一个网段范围（`legacy_key=inventory`），`automatic_domain_candidate` 导入为资产；完成后写入 `domain_scope_migration`。此后旧调度器只撤销失效任务、不再创建新任务，`POST /api/config/runtime/automatic_target` 若修改 `domain_discovery` 返回 409 `legacy_config_migrated`。旧 SQL 函数与表在本版本保留，下一版本移除。
+旧规则通过兼容版本的启动迁移导入发现范围，完成后会在 `domain_scope_migration` 写入 `legacy_automatic_domain`。使用过旧策略的实例需要在切换到移除兼容代码的后端前完成这一步，让旧作业和扫描任务结束，并核对迁移后的范围和资产。
+
+新版后端启动并更新 DNS 任务校验后，可手动执行 [`retire_automatic_domain.sql`](../source/database/retire_automatic_domain.sql)。脚本在同一事务内核对迁移标记、待处理或运行中的旧任务、两张旧表的行数，再删除旧配置键、SQL 函数、表和索引。脚本遇到未完成任务或非空旧表时会回滚。已迁移的范围、历史作业和配置修订可继续查询。
 
 ### API
 
