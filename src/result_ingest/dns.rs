@@ -375,9 +375,17 @@ pub(crate) async fn save_dns_scanner_results(
         "DNS 批次写入租约已领取"
     );
     let stage = WriteStage::new("write_dns_elasticsearch");
+    // The domain-scope reconciler searches these records as soon as the
+    // execution succeeds. Every batch must be visible, even if the final batch is empty.
     let dns_references = match tokio::time::timeout(
         DNS_BATCH_WRITE_TIMEOUT,
-        elasticsearch.persist_dns_observations(&context, "default", &observations, write_mode),
+        elasticsearch.persist_dns_observations(
+            &context,
+            "default",
+            &observations,
+            write_mode,
+            profile == "dns_enum",
+        ),
     )
     .await
     {

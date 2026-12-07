@@ -1643,6 +1643,7 @@ impl ElasticsearchService {
         tenant_id: &str,
         observations: &[DnsObservation],
         mode: DnsWriteMode,
+        wait_for_current_records: bool,
     ) -> Result<Vec<String>, String> {
         if !self.enabled() {
             return Err("Elasticsearch 未启用，无法保存 DNS 观察".to_owned());
@@ -1740,10 +1741,15 @@ impl ElasticsearchService {
             .persist_dns_observation_documents(context, &observation_documents, mode)
             .await?;
         if !record_bulk.is_empty() {
+            let refresh = if wait_for_current_records {
+                "&refresh=wait_for"
+            } else {
+                ""
+            };
             let response = self
                 .send_bulk_with_retry(
                     &format!(
-                        "/_bulk?wait_for_active_shards={}",
+                        "/_bulk?wait_for_active_shards={}{refresh}",
                         self.inner.config.write_wait_for_active_shards
                     ),
                     &record_bulk,
