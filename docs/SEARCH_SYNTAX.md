@@ -210,7 +210,7 @@ domain IN ("api.example.com", "www.example.com") AND service = "https"
 `domain:` 等同于包含匹配。支持 `=`、`!=`、`~`、`!~`、`IN` 和 `NOT IN`；不支持
 `EXISTS(domain)` 或范围比较。域名不允许写在 `has_endpoint(...)` 内。
 
-测绘结果的 `domains` 列出每个 IP 最多 8 个近期可见的当前 `A`/`AAAA` 名称。IP 资产详情的 `domains` 最多返回 50 个名称。普通用户按 DNS 记录最后一次观察的任务归属读取，具有相应全局搜索或资产详情权限的用户可读取各自入口的全局 DNS 关联。证书名称通过独立字段 `tls_names` 提供，可用 `tls.san` 搜索。联测结果提供的域名通过 `federation_domain` 返回。
+测绘结果与 IP 资产详情都通过 `domains` 字段返回当前 `A` 或 `AAAA` 记录指向该 IP 的域名。测绘结果中每个 IP 最多返回 8 个名称，资产详情最多返回 50 个。普通用户按 DNS 记录最后一次观察的任务归属读取，具有相应全局搜索或资产详情权限的用户可读取各自入口的全局 DNS 关联。
 
 域名搜索依赖 Elasticsearch DNS RR 索引。DNS 记录超过 10000 条、CNAME 链的唯一域名超过
 1000 个时，接口返回 HTTP `422` 和 `DOMAIN_RESULT_TOO_BROAD`，请改用精确域名或增加其他

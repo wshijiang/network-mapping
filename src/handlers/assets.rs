@@ -81,7 +81,6 @@ struct AssetSummary {
     os: crate::os_detection::OsInference,
     ip: String,
     domains: Vec<String>,
-    tls_names: Vec<String>,
     asn: Option<String>,
     isp: Option<String>,
     as_org: Option<String>,
@@ -445,7 +444,6 @@ fn asset_summary_current_search_body(filters: Vec<Value>) -> Value {
             }},
             "services": {"cardinality": {"field": "service", "precision_threshold": 40000}},
             "scanners": {"cardinality": {"field": "scanner_id", "precision_threshold": 40000}},
-            "tls_names": {"terms": {"field": "tls_names", "size": ASSET_DOMAIN_LIMIT}},
             "latest": {"top_hits": {"size": 1, "sort": [
                 {"observed_at_ms": "desc"},
                 {"port": "asc"}
@@ -577,19 +575,11 @@ async fn get_asset_summary_from_elasticsearch(
             Vec::new()
         }
     };
-    let tls_names = current
-        .pointer("/aggregations/tls_names/buckets")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(|bucket| bucket["key"].as_str().map(str::to_owned))
-        .collect();
     let summary = AssetSummary {
         intel: intelligence.remove(0),
         os: host_os,
         ip: ip.to_owned(),
         domains,
-        tls_names,
         asn,
         isp: text("isp"),
         as_org: text("as_org"),

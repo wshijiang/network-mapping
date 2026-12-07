@@ -97,8 +97,6 @@ struct SearchResponse {
 struct SearchItem {
     ip_address: String,
     domains: Vec<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    federation_domain: Option<String>,
     port: Option<i32>,
     protocol: Option<String>,
     service: Option<String>,
@@ -465,7 +463,6 @@ async fn respond_search_elasticsearch(
                     intel,
                     ip_address: item.ip_address,
                     domains: Vec::new(),
-                    federation_domain: None,
                     port: Some(item.port),
                     protocol: item.protocol,
                     service: item.service,
@@ -711,9 +708,6 @@ fn merge_federation_items(
                 item.isp = item.isp.take().or_else(|| record.isp.clone());
             }
             merge_federation_web(&mut item.web, record);
-            if item.federation_domain.is_none() {
-                item.federation_domain.clone_from(&record.domain);
-            }
             item.data_origin = Some("merged".into());
             for source in &record.sources {
                 if !item.federation_sources.contains(source) {
@@ -725,7 +719,6 @@ fn merge_federation_items(
                 intel: crate::threat_intel::Annotation::default(),
                 ip_address: record.ip.clone(),
                 domains: Vec::new(),
-                federation_domain: record.domain.clone(),
                 port: Some(i32::from(record.port)),
                 protocol: Some(record.protocol.clone()),
                 service: record.service.clone(),
@@ -903,7 +896,6 @@ mod tests {
             intel: crate::threat_intel::Annotation::default(),
             ip_address: ip.into(),
             domains: Vec::new(),
-            federation_domain: None,
             port: Some(port),
             protocol: Some("tcp".into()),
             service: Some("https".into()),
