@@ -58,6 +58,27 @@ CREATE TABLE IF NOT EXISTS domain_scope_migration (
     details JSONB NOT NULL DEFAULT '{}'
 );
 
+CREATE OR REPLACE FUNCTION domain_scope_resolvers(resolver_id TEXT) RETURNS JSONB
+LANGUAGE SQL STABLE AS $$
+    SELECT CASE WHEN resolver_id = '' THEN '[]'::JSONB ELSE (
+        SELECT jsonb_build_array(jsonb_build_object(
+            'id', lower(btrim(r->>'id')), 'label', btrim(r->>'label'),
+            'ip', host(btrim(r->>'ip')::INET), 'port', r->'port',
+            'transport', lower(btrim(r->>'transport'))))
+        FROM runtime_configuration c, LATERAL jsonb_array_elements(c.document->'resolvers') r
+        WHERE c.namespace = 'dns_resolvers'
+          AND lower(btrim(r->>'id')) = lower(resolver_id)
+          AND COALESCE(r->>'enabled', 'true') = 'true'
+        LIMIT 1
+    ) END;
+$$;
+
+-- Keep the v1 signature available to already queued tasks through version N.
+CREATE OR REPLACE FUNCTION automatic_domain_resolvers(rule JSONB) RETURNS JSONB
+LANGUAGE SQL STABLE AS $$
+    SELECT domain_scope_resolvers(rule->>'resolver_id');
+$$;
+
 CREATE OR REPLACE FUNCTION domain_scope_name_allowed(config JSONB, candidate TEXT) RETURNS BOOLEAN
 LANGUAGE SQL STABLE AS $$
     SELECT (

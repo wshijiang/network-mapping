@@ -448,7 +448,7 @@ async fn refill_dns(
         }
         let Some(resolvers): Option<Value> = client
             .query_one(
-                "SELECT automatic_domain_resolvers(jsonb_build_object('resolver_id', $1::TEXT))",
+                "SELECT domain_scope_resolvers($1::TEXT)",
                 &[&scope.config.resolver_id],
             )
             .await?
