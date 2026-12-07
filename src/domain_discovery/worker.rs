@@ -45,7 +45,7 @@ pub(super) async fn process_one(
     let tx = c.transaction().await?;
     tx.execute("UPDATE domain_discovery_job SET status='failed',last_error='attempts_exhausted',updated_at=NOW() WHERE attempts>=3 AND (status='pending' OR (status='running' AND lease_until<NOW()))", &[]).await?;
     tx.execute("UPDATE domain_discovery_job j SET status='cancelled',last_error='owner_unavailable',claim_token=NULL,lease_until=NULL,updated_at=NOW() FROM users u WHERE j.owner_id=u.id AND (u.disabled_at IS NOT NULL OR u.deleted_at IS NOT NULL) AND j.status IN ('pending','running')", &[]).await?;
-    let row=tx.query_opt("SELECT j.* FROM domain_discovery_job j JOIN users u ON u.id=j.owner_id WHERE u.disabled_at IS NULL AND u.deleted_at IS NULL AND ((j.status='pending' AND j.available_at<=NOW()) OR (j.status='running' AND j.lease_until<NOW())) AND j.attempts<3 AND (j.automatic_rule IS NULL OR automatic_domain_rule_active(j.automatic_rule)) AND (j.scope_id IS NULL OR domain_scope_job_active(j.scope_id, j.scope_revision)) ORDER BY j.created_at FOR UPDATE OF j SKIP LOCKED LIMIT 1", &[]).await?;
+    let row=tx.query_opt("SELECT j.* FROM domain_discovery_job j JOIN users u ON u.id=j.owner_id WHERE u.disabled_at IS NULL AND u.deleted_at IS NULL AND ((j.status='pending' AND j.available_at<=NOW()) OR (j.status='running' AND j.lease_until<NOW())) AND j.attempts<3 AND j.automatic_rule IS NULL AND (j.scope_id IS NULL OR domain_scope_job_active(j.scope_id, j.scope_revision)) ORDER BY j.created_at FOR UPDATE OF j SKIP LOCKED LIMIT 1", &[]).await?;
     let Some(row) = row else {
         tx.commit().await?;
         return Ok(false);
@@ -54,7 +54,6 @@ pub(super) async fn process_one(
     let owner: i32 = row.get("owner_id");
     let seed: String = row.get("seed");
     let related: bool = row.get("include_related");
-    let automatic_rule: Option<Value> = row.get("automatic_rule");
     let scope_id: Option<Uuid> = row.get("scope_id");
     let module: Option<String> = row.get("module");
     let attempt: i64 = i64::from(row.get::<_, i32>("attempts")) + 1;
@@ -244,34 +243,6 @@ pub(super) async fn process_one(
                 return Ok(true);
             }
         }
-    } else if let Some(rule) = automatic_rule
-        .as_ref()
-        .filter(|rule| rule["source"] == "inventory")
-    {
-        let (domains, truncated) = match es
-            .automatic_inventory_domains(rule, limits.discovery_names)
-            .await
-        {
-            Ok(evidence) => evidence,
-            Err(error) => {
-                tracing::warn!(event = "DomainInventoryReadFailed", %error, "自动枚举域名稍后重试");
-                retry(pool, id, token, "inventory_search_failed").await?;
-                return Ok(true);
-            }
-        };
-        let mut evidence = Evidence::empty(&seed);
-        if truncated {
-            evidence.truncate("discovery_names");
-        }
-        evidence.candidates = domains
-            .into_iter()
-            .map(|name| Candidate {
-                name,
-                relation: "inventory".into(),
-                certificate_ids: vec![],
-            })
-            .collect();
-        Ok(evidence)
     } else {
         let stored = match settings::load(pool, DOMAIN_DISCOVERY_SCOPE).await {
             Ok(stored) => stored,
@@ -385,16 +356,7 @@ pub(super) async fn process_one(
             } else {
                 "succeeded"
             };
-            let mut connection = pool.get().await?;
-            let tx = connection.transaction().await?;
-            let completed = tx.execute("UPDATE domain_discovery_job SET status=$3,summary=$4,last_error=NULL,claim_token=NULL,lease_until=NULL,updated_at=NOW() WHERE id=$1 AND claim_token=$2 AND status='running' AND lease_until>NOW() AND (automatic_rule IS NULL OR automatic_domain_rule_active(automatic_rule))", &[&id,&token,&state,&json!({"domains":evidence.candidates.len(),"certificates":evidence.certificates.len(),"truncated":evidence.truncated,"incomplete_certificates":evidence.incomplete_certificates,"source_errors":evidence.source_errors,"stored":stored_assets.map(|counts| counts.0),"new_domains":stored_assets.map(|counts| counts.1)})]).await?;
-            if completed == 1
-                && let Some(rule) = &automatic_rule
-            {
-                super::automatic::save_candidates(&tx, id, rule, &evidence, limits.discovery_names)
-                    .await?;
-            }
-            tx.commit().await?;
+            pool.get().await?.execute("UPDATE domain_discovery_job SET status=$3,summary=$4,last_error=NULL,claim_token=NULL,lease_until=NULL,updated_at=NOW() WHERE id=$1 AND claim_token=$2 AND status='running' AND lease_until>NOW() AND automatic_rule IS NULL", &[&id,&token,&state,&json!({"domains":evidence.candidates.len(),"certificates":evidence.certificates.len(),"truncated":evidence.truncated,"incomplete_certificates":evidence.incomplete_certificates,"source_errors":evidence.source_errors,"stored":stored_assets.map(|counts| counts.0),"new_domains":stored_assets.map(|counts| counts.1)})]).await?;
         }
         Err(error) if error.retryable => retry(pool, id, token, error.code).await?,
         Err(error) => fail(pool, id, token, error.code).await?,

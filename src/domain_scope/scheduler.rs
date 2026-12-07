@@ -7,7 +7,6 @@ use super::store::Scope;
 use super::{AssetUpsert, DnsResolution, MODULES, SOURCE_SEED, TASK_STRATEGY};
 use crate::clock::get_unix_epoch_ms;
 use crate::config::DEFAULT_COMMON_SCAN_PORTS;
-use crate::domain_discovery::automatic::{insert_execution, scanner_available};
 use crate::elasticsearch::ElasticsearchService;
 use crate::scan_control::{creation::build_scan_plan, dispatch::refresh_task_aggregate};
 use crate::system_maintenance::SystemMaintenanceState;
@@ -52,9 +51,6 @@ async fn tick(pool: &Pool, es: &ElasticsearchService, paused: bool) -> Result<()
         .get(0);
     if !locked {
         return Ok(());
-    }
-    if let Err(error) = super::legacy::import(pool, es).await {
-        tracing::warn!(event = "LegacyDomainImportFailed", %error, "旧版自动域名发现迁移稍后重试");
     }
     let result = async {
         revoke(pool).await?;
@@ -968,6 +964,47 @@ async fn reconcile_ptr(
         .await?;
         tx.commit().await?;
     }
+    Ok(())
+}
+
+pub(super) async fn scanner_available(
+    tx: &Transaction<'_>,
+    family: &str,
+    profile: &str,
+    plan: &Value,
+    resolvers: &Value,
+    owner: i32,
+) -> Result<bool, tokio_postgres::Error> {
+    let engine_gate = crate::scanner_config::required_stage_engine_gate("s", "$2::jsonb");
+    let health_seconds = crate::scanner_health::seconds_sql();
+    let sql = format!(
+        "SELECT EXISTS(SELECT 1 FROM scanner_info s
+            WHERE s.is_enable AND s.deleted_at IS NULL AND s.accepting_tasks
+              AND s.runtime_state NOT IN ('stopping','offline')
+              AND s.last_seen_at >= NOW() - ({health_seconds}) * INTERVAL '1 second'
+              AND (s.dispatch_scope = 'shared' OR (s.dispatch_scope = 'dedicated' AND s.dispatch_owner_id = $4))
+              AND s.supports_{family} AND s.{family}_ready AND s.scan_capabilities->'profiles' ? $1
+              AND (jsonb_array_length($3::jsonb) = 0
+                OR COALESCE((s.scan_capabilities->>'explicit_dns_resolvers')::BOOLEAN, FALSE))
+              AND (NOT EXISTS(SELECT 1 FROM jsonb_array_elements($3::jsonb) r WHERE r->>'ip' LIKE '%:%')
+                OR (s.supports_ipv6 AND s.ipv6_ready))
+              {engine_gate})"
+    );
+    Ok(tx
+        .query_one(&sql, &[&profile, plan, resolvers, &owner])
+        .await?
+        .get(0))
+}
+
+pub(super) async fn insert_execution(
+    tx: &Transaction<'_>,
+    task: i32,
+) -> Result<(), tokio_postgres::Error> {
+    tx.execute(
+        "INSERT INTO scan_task_execution (execution_id,task_id) VALUES ($1,$2)",
+        &[&Uuid::now_v7().to_string(), &task],
+    )
+    .await?;
     Ok(())
 }
 

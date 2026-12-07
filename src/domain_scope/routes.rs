@@ -65,16 +65,7 @@ async fn list(
                 scope
             })
             .collect();
-        let legacy_migrated: bool = pool
-            .get()
-            .await?
-            .query_one(
-                "SELECT EXISTS(SELECT 1 FROM domain_scope_migration WHERE key=$1)",
-                &[&super::legacy::MIGRATION_KEY],
-            )
-            .await?
-            .get(0);
-        Ok(json!({"scopes": scopes, "can_manage": viewer.can_manage, "assets_available": counts.is_some(), "legacy_migrated": legacy_migrated}))
+        Ok(json!({"scopes": scopes, "can_manage": viewer.can_manage, "assets_available": counts.is_some()}))
     }.await)
 }
 

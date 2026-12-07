@@ -321,16 +321,6 @@ async fn save_runtime_config_h(
             .json(json!({"success": false, "message": "配置版本或变更原因无效"}));
     }
 
-    if namespace.as_str() == AUTOMATIC_TARGET_NAMESPACE {
-        let current = settings.automatic_target.get().await.value.domain_discovery;
-        if let Err(response) =
-            crate::domain_scope::legacy::guard_frozen(pool.get_ref(), &current, &body.document)
-                .await
-        {
-            return response;
-        }
-    }
-
     macro_rules! publish {
         ($namespace:expr, $parse:path, $target:ident, $after:expr) => {{
             let value = match $parse(body.document.clone()) {

@@ -5,9 +5,9 @@
 //! Both modules only target names under the scope's suffixes and require the
 //! owner's written authorization (`active.authorized`).
 use super::config::{ActiveEnumeration, ScopeConfig};
+use super::scheduler::{insert_execution, scanner_available};
 use super::store::Scope;
 use super::{MODULE_BRUTEFORCE, MODULE_PERMUTATION, MODULE_REVERSE_PTR, TASK_STRATEGY};
-use crate::domain_discovery::automatic::{insert_execution, scanner_available};
 use crate::elasticsearch::ElasticsearchService;
 use crate::scan_control::creation::build_scan_plan;
 use deadpool_postgres::Pool;

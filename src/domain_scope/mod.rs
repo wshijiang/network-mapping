@@ -4,7 +4,6 @@ pub mod cli;
 pub mod config;
 pub(crate) mod enumeration;
 pub(crate) mod feedback;
-pub(crate) mod legacy;
 pub(crate) mod modules;
 pub(crate) mod notify;
 pub(crate) mod query;

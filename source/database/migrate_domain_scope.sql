@@ -22,6 +22,8 @@ ALTER TABLE domain_scope ADD COLUMN IF NOT EXISTS change_notified_at TIMESTAMPTZ
 CREATE INDEX IF NOT EXISTS domain_scope_owner_idx
     ON domain_scope (owner_id, created_at DESC) WHERE deleted_at IS NULL;
 
+-- Historical rule documents identify retired jobs and remain readable for audit.
+ALTER TABLE domain_discovery_job ADD COLUMN IF NOT EXISTS automatic_rule JSONB;
 ALTER TABLE domain_discovery_job ADD COLUMN IF NOT EXISTS scope_id UUID REFERENCES domain_scope(id) ON DELETE CASCADE;
 ALTER TABLE domain_discovery_job ADD COLUMN IF NOT EXISTS scope_revision BIGINT;
 ALTER TABLE domain_discovery_job ADD COLUMN IF NOT EXISTS module TEXT;
@@ -71,12 +73,6 @@ LANGUAGE SQL STABLE AS $$
           AND COALESCE(r->>'enabled', 'true') = 'true'
         LIMIT 1
     ) END;
-$$;
-
--- Keep the v1 signature available to already queued tasks through version N.
-CREATE OR REPLACE FUNCTION automatic_domain_resolvers(rule JSONB) RETURNS JSONB
-LANGUAGE SQL STABLE AS $$
-    SELECT domain_scope_resolvers(rule->>'resolver_id');
 $$;
 
 CREATE OR REPLACE FUNCTION domain_scope_name_allowed(config JSONB, candidate TEXT) RETURNS BOOLEAN
@@ -152,7 +148,7 @@ LANGUAGE SQL STABLE AS $$
     ), FALSE);
 $$;
 
--- Redefines the latest version from migrate_automatic_domain.sql and adds the scope branch.
+-- Retired automatic-domain tasks cannot be reclaimed or accept new results.
 CREATE OR REPLACE FUNCTION dns_scan_task_enabled(task scan_task) RETURNS BOOLEAN
 LANGUAGE SQL STABLE AS $$
     SELECT NOT EXISTS (
@@ -165,40 +161,7 @@ LANGUAGE SQL STABLE AS $$
         OR task.generation_metadata ? 'domain_scope' THEN
             task.generation_strategy = 'domain_scope' AND domain_scope_task_enabled(task)
     WHEN task.generation_strategy = 'automatic_domain'
-        OR task.generation_metadata ? 'automatic_domain' THEN COALESCE((
-        SELECT task.generation_strategy = 'automatic_domain' AND automatic_domain_rule_active(rule)
-           AND CASE WHEN task.task_kind = 'dns' THEN
-               rule->>'mode' IN ('dns', 'scan')
-               AND task.dns_resolvers = automatic_domain_resolvers(rule)
-               AND cardinality(task.dns_targets) > 0
-               AND NOT EXISTS (
-                   SELECT 1 FROM unnest(task.dns_targets) d
-                   WHERE automatic_domain_candidate_current(rule, d) IS NOT TRUE
-               )
-           ELSE
-               rule->>'mode' = 'scan' AND task.scan_profile = 'port_only'
-               AND task.task_port = COALESCE(NULLIF(rule->>'ports', ''), (
-                   SELECT NULLIF(document->>'common_ports', '') FROM runtime_configuration WHERE namespace = 'automatic_target'
-               ), task.task_port)
-               AND cardinality(task.task_target) > 0
-               AND task.generation_metadata #> '{automatic_domain,resolvers}' = automatic_domain_resolvers(rule)
-               AND (COALESCE(rule->>'source', 'roots') <> 'inventory' OR EXISTS (
-                   SELECT 1 FROM scan_task_lineage l JOIN scan_task p ON p.id = l.parent_task_id
-                   WHERE l.child_task_id = task.id AND cardinality(p.dns_targets) > 0
-                     AND NOT EXISTS (
-                         SELECT 1 FROM unnest(p.dns_targets) d
-                         WHERE automatic_domain_candidate_current(rule, d) IS NOT TRUE
-                     )
-               ))
-               AND NOT EXISTS (
-                   SELECT 1 FROM unnest(task.task_target) ip
-                   WHERE NOT automatic_domain_ip_allowed(rule, (
-                       SELECT document FROM runtime_configuration WHERE namespace = 'dns_follow_up'
-                   ), ip)
-               )
-           END
-        FROM (SELECT task.generation_metadata #> '{automatic_domain,rule}' AS rule) r
-    ), FALSE) ELSE TRUE END;
+        OR task.generation_metadata ? 'automatic_domain' THEN FALSE ELSE TRUE END;
 $$;
 
 CREATE OR REPLACE FUNCTION domain_scope_job_active(scope UUID, scope_revision BIGINT) RETURNS BOOLEAN
