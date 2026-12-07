@@ -4,7 +4,8 @@
 use super::config::{ScopeConfig, within};
 use super::{
     AssetUpsert, MODULE_BRUTEFORCE, MODULE_CT_CRTSH, MODULE_DNS_GRAPH, MODULE_INVENTORY_QUERY,
-    MODULE_LOCAL_INVENTORY, MODULE_PERMUTATION, MODULE_TLS_SAN, MODULE_WEB_HARVEST,
+    MODULE_LOCAL_INVENTORY, MODULE_PERMUTATION, MODULE_REVERSE_PTR, MODULE_TLS_SAN,
+    MODULE_WEB_HARVEST,
 };
 use crate::elasticsearch::ElasticsearchService;
 use deadpool_postgres::Pool;
@@ -26,7 +27,8 @@ pub fn seeds(config: &ScopeConfig, module: &str) -> Vec<String> {
         | MODULE_TLS_SAN
         | MODULE_WEB_HARVEST
         | MODULE_INVENTORY_QUERY
-        | MODULE_PERMUTATION => {
+        | MODULE_PERMUTATION
+        | MODULE_REVERSE_PTR => {
             vec![SCOPE_SEED.to_owned()]
         }
         _ => Vec::new(),
@@ -46,6 +48,11 @@ pub fn applicable(config: &ScopeConfig, module: &str, seed: &str) -> bool {
         MODULE_INVENTORY_QUERY => !config.inventory_queries.is_empty(),
         MODULE_BRUTEFORCE | MODULE_PERMUTATION => {
             config.active.authorized && config.mode != super::config::Mode::Paused
+        }
+        MODULE_REVERSE_PTR => {
+            config.active.authorized
+                && config.mode != super::config::Mode::Paused
+                && !config.networks.is_empty()
         }
         _ => true,
     }

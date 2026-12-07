@@ -879,6 +879,9 @@ async fn reconcile_enumeration(
     let records = es
         .task_domain_records(row.get("public_task_id"), view)
         .await?;
+    if module == super::MODULE_REVERSE_PTR {
+        return reconcile_ptr(pool, es, scope, owner, config, &records).await;
+    }
     let found: BTreeSet<String> = records
         .iter()
         .filter_map(|record| record["domain"].as_str().map(str::to_owned))
@@ -903,6 +906,64 @@ async fn reconcile_enumeration(
             "domain_scope.enum_hits",
             &scope.to_string(),
             json!({"module": module, "hits": assets.len(), "new_domains": outcome.created.len()}),
+        )
+        .await?;
+        tx.commit().await?;
+    }
+    Ok(())
+}
+
+/// Hostnames from the PTR answers of a finished sweep: in-scope names become
+/// assets, the registrable roots of the others are strong relations (their
+/// address lies in a seed network) handled by the inclusion policy.
+async fn reconcile_ptr(
+    pool: &Pool,
+    es: &ElasticsearchService,
+    scope: Uuid,
+    owner: i32,
+    config: &ScopeConfig,
+    records: &[Value],
+) -> Result<(), Error> {
+    let names: BTreeSet<String> = records
+        .iter()
+        .filter(|record| record["record_type"] == "PTR")
+        .filter_map(|record| record["value"].as_str())
+        .filter_map(|value| crate::dns::canonical_scan_domain(value).ok())
+        .collect();
+    let shared = super::related::global_shared_extra(pool).await;
+    let relations: Vec<super::related::Relation> = names
+        .iter()
+        .filter(|name| config.matching_suffix(name).is_none())
+        .filter_map(|name| {
+            let root = super::related::registrable_root(name)?;
+            (!super::related::shared_infrastructure(&root, &shared) && !config.excluded(&root))
+                .then(|| super::related::Relation {
+                    root,
+                    module: super::MODULE_REVERSE_PTR.to_owned(),
+                    relation: "ptr".into(),
+                    strong: true,
+                    sample: name.clone(),
+                    depth: 1,
+                })
+        })
+        .collect();
+    let assets = super::modules::to_assets(config, names, super::MODULE_REVERSE_PTR, 0, true);
+    let assets = super::modules::drop_globally_excluded(pool, assets).await?;
+    let outcome = es.upsert_domain_assets(scope, owner, &assets).await?;
+    super::related::record(pool, config, scope, relations)
+        .await
+        .map_err(|error| error.code)?;
+    super::related::admit_pending(pool, es, scope)
+        .await
+        .map_err(|error| error.code)?;
+    if !outcome.created.is_empty() {
+        let mut client = pool.get().await?;
+        let tx = client.transaction().await?;
+        system_audit(
+            &tx,
+            "domain_scope.enum_hits",
+            &scope.to_string(),
+            json!({"module": super::MODULE_REVERSE_PTR, "hits": assets.len(), "new_domains": outcome.created.len()}),
         )
         .await?;
         tx.commit().await?;

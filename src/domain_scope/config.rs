@@ -68,6 +68,8 @@ pub struct Modules {
     /// Active modules stay off until the scope owner confirms authorization.
     pub bruteforce: ModuleSchedule,
     pub permutation: ModuleSchedule,
+    /// Reverse lookups of the seed networks (needs `networks`).
+    pub reverse_ptr: ModuleSchedule,
 }
 
 impl Default for Modules {
@@ -84,7 +86,8 @@ impl Default for Modules {
             web_harvest: ModuleSchedule::default(),
             inventory_query: ModuleSchedule::default(),
             bruteforce: active.clone(),
-            permutation: active,
+            permutation: active.clone(),
+            reverse_ptr: active,
         }
     }
 }
@@ -125,6 +128,7 @@ impl Modules {
             super::MODULE_INVENTORY_QUERY => Some(&self.inventory_query),
             super::MODULE_BRUTEFORCE => Some(&self.bruteforce),
             super::MODULE_PERMUTATION => Some(&self.permutation),
+            super::MODULE_REVERSE_PTR => Some(&self.reverse_ptr),
             _ => None,
         }
     }
@@ -321,6 +325,7 @@ impl ScopeConfig {
             ("资产查询", &self.modules.inventory_query),
             ("字典爆破", &self.modules.bruteforce),
             ("变异组合", &self.modules.permutation),
+            ("PTR 反查", &self.modules.reverse_ptr),
         ] {
             if !in_range(schedule.interval_seconds, 300, 2_592_000) {
                 return Err(format!("{name}模块的运行周期须为 300～2592000 秒"));
@@ -334,8 +339,14 @@ impl ScopeConfig {
         if self.active_enabled() && !self.active.authorized {
             return Err("启用主动枚举模块前必须确认已获得对这些域名的书面授权".into());
         }
-        if self.active_enabled() && self.domains.is_empty() && self.included_roots.is_empty() {
-            return Err("主动枚举需要至少一个根域".into());
+        if (self.modules.bruteforce.enabled || self.modules.permutation.enabled)
+            && self.domains.is_empty()
+            && self.included_roots.is_empty()
+        {
+            return Err("字典爆破与变异组合需要至少一个根域".into());
+        }
+        if self.modules.reverse_ptr.enabled && self.networks.is_empty() {
+            return Err("PTR 反查需要至少一个网段种子".into());
         }
         if !in_range(self.max_auto_roots_per_day, 1, MAX_AUTO_ROOTS_PER_DAY) {
             return Err(format!(
@@ -367,7 +378,9 @@ impl ScopeConfig {
 
     /// Whether any active (querying) module is switched on.
     pub fn active_enabled(&self) -> bool {
-        self.modules.bruteforce.enabled || self.modules.permutation.enabled
+        self.modules.bruteforce.enabled
+            || self.modules.permutation.enabled
+            || self.modules.reverse_ptr.enabled
     }
 
     pub fn excluded(&self, name: &str) -> bool {

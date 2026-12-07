@@ -894,11 +894,11 @@ impl ElasticsearchService {
         loop {
             let mut body = json!({
                 "size": 5000, "track_total_hits": false,
-                "_source": ["domain", "record_type", "ip", "target_domain"],
+                "_source": ["domain", "record_type", "ip", "target_domain", "value"],
                 "query": {"bool": {"filter": [
                     {"term": {"tenant_id": "default"}}, {"term": {"state": "active"}},
                     {"term": {"dns_view_id": view}}, {"term": {"last_task_id": task_public_id}},
-                    {"terms": {"record_type": ["A", "AAAA", "CNAME"]}}
+                    {"terms": {"record_type": ["A", "AAAA", "CNAME", "PTR"]}}
                 ]}},
                 "sort": [{"domain": "asc"}, {"record_type": "asc"}, {"value": "asc"}]
             });

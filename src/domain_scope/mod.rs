@@ -30,7 +30,8 @@ pub const MODULE_WEB_HARVEST: &str = "web_harvest";
 pub const MODULE_INVENTORY_QUERY: &str = "inventory_query";
 pub const MODULE_BRUTEFORCE: &str = "bruteforce";
 pub const MODULE_PERMUTATION: &str = "permutation";
-pub const MODULES: [&str; 8] = [
+pub const MODULE_REVERSE_PTR: &str = "reverse_ptr";
+pub const MODULES: [&str; 9] = [
     MODULE_CT_CRTSH,
     MODULE_LOCAL_INVENTORY,
     MODULE_DNS_GRAPH,
@@ -39,9 +40,10 @@ pub const MODULES: [&str; 8] = [
     MODULE_INVENTORY_QUERY,
     MODULE_BRUTEFORCE,
     MODULE_PERMUTATION,
+    MODULE_REVERSE_PTR,
 ];
 /// Modules that query the targets' DNS through a scanner and so need authorization.
-pub const ACTIVE_MODULES: [&str; 2] = [MODULE_BRUTEFORCE, MODULE_PERMUTATION];
+pub const ACTIVE_MODULES: [&str; 3] = [MODULE_BRUTEFORCE, MODULE_PERMUTATION, MODULE_REVERSE_PTR];
 /// Server-side modules that read local data instead of fetching a CT snapshot.
 pub const FEEDBACK_MODULES: [&str; 4] = [
     MODULE_DNS_GRAPH,
@@ -59,7 +61,7 @@ pub fn source_weights() -> Value {
     json!({
         SOURCE_SEED: 50, SOURCE_MANUAL: 40, MODULE_CT_CRTSH: 40, MODULE_LOCAL_INVENTORY: 30,
         "federation": 40, "inventory_query": 50, "dns_graph": 30, "tls_san": 30, SOURCE_RELATED_ROOT: 30, "web_harvest": 30,
-        "axfr": 60, "reverse_ptr": 30, "bruteforce": 0, "permutation": 0,
+        "axfr": 60, "reverse_ptr": 30, "bruteforce": 0, "permutation": 0, "ptr": 0,
     })
 }
 

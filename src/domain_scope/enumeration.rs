@@ -6,11 +6,12 @@
 //! owner's written authorization (`active.authorized`).
 use super::config::{ActiveEnumeration, ScopeConfig};
 use super::store::Scope;
-use super::{MODULE_BRUTEFORCE, MODULE_PERMUTATION, TASK_STRATEGY};
+use super::{MODULE_BRUTEFORCE, MODULE_PERMUTATION, MODULE_REVERSE_PTR, TASK_STRATEGY};
 use crate::domain_discovery::automatic::{insert_execution, scanner_available};
 use crate::elasticsearch::ElasticsearchService;
 use crate::scan_control::creation::build_scan_plan;
 use deadpool_postgres::Pool;
+use ipnet::IpNet;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
@@ -289,6 +290,102 @@ pub fn plan_names(
     (tasks, truncated)
 }
 
+/// Reverse zones are cut at /24 (IPv4) and /120 (IPv6) pieces; one task covers a few pieces.
+const PTR_PIECES_PER_TASK: usize = 8;
+const MIN_PTR_PREFIX_V6: u8 = 120;
+
+/// `c.b.a.in-addr.arpa` / nibble `ip6.arpa` zone containing the whole network.
+pub fn reverse_zone(net: &IpNet) -> String {
+    match net {
+        IpNet::V4(net) => {
+            let o = net.network().octets();
+            let keep = usize::from((net.prefix_len() / 8).min(3));
+            let labels: Vec<String> = o[..keep].iter().rev().map(u8::to_string).collect();
+            format!("{}.in-addr.arpa", labels.join("."))
+        }
+        IpNet::V6(net) => {
+            let nibbles = usize::from(net.prefix_len() / 4);
+            let hex = format!("{:032x}", u128::from(net.network()));
+            let labels: Vec<String> = hex[..nibbles].chars().rev().map(String::from).collect();
+            format!("{}.ip6.arpa", labels.join("."))
+        }
+    }
+}
+
+fn address_count(net: &IpNet) -> u64 {
+    let bits = match net {
+        IpNet::V4(net) => 32 - net.prefix_len(),
+        IpNet::V6(net) => 128 - net.prefix_len(),
+    };
+    1u64 << bits
+}
+
+/// Seed networks cut into /24 (IPv4) or ≤/120 (IPv6) pieces; pieces inside an
+/// excluded network are dropped. The flag is true when a network was skipped
+/// (IPv6 wider than /120).
+pub fn ptr_pieces(config: &ScopeConfig) -> (Vec<IpNet>, bool) {
+    let mut pieces = BTreeSet::new();
+    let mut skipped = false;
+    for net in &config.networks {
+        match net {
+            IpNet::V4(v4) if v4.prefix_len() < 24 => {
+                if let Ok(subnets) = v4.subnets(24) {
+                    pieces.extend(subnets.map(IpNet::V4));
+                }
+            }
+            IpNet::V6(v6) if v6.prefix_len() < MIN_PTR_PREFIX_V6 => {
+                let _ = v6;
+                skipped = true;
+            }
+            _ => {
+                pieces.insert(*net);
+            }
+        }
+    }
+    let pieces = pieces
+        .into_iter()
+        .filter(|piece| !config.excluded_cidrs.iter().any(|ex| ex.contains(piece)))
+        .collect();
+    (pieces, skipped)
+}
+
+pub fn plan_ptr(config: &ScopeConfig, active: &ActiveEnumeration) -> (Vec<EnumTask>, bool) {
+    let (pieces, mut truncated) = ptr_pieces(config);
+    let mut remaining = active.max_queries_per_run;
+    let mut tasks = Vec::new();
+    for group in pieces.chunks(PTR_PIECES_PER_TASK) {
+        let mut chosen: Vec<&IpNet> = Vec::new();
+        let mut queries = 0;
+        for piece in group {
+            let count = address_count(piece);
+            if count > remaining.saturating_sub(queries) {
+                truncated = true;
+                break;
+            }
+            queries += count;
+            chosen.push(piece);
+        }
+        if chosen.is_empty() || tasks.len() >= MAX_TASKS_PER_RUN {
+            return (tasks, true);
+        }
+        remaining -= queries;
+        let parents: BTreeSet<String> = chosen.iter().map(|piece| reverse_zone(piece)).collect();
+        tasks.push(EnumTask {
+            parents: parents.into_iter().collect(),
+            options: json!({
+                "mode": "ptr", "cidrs": chosen.iter().map(|piece| piece.to_string()).collect::<Vec<_>>(),
+                "record_types": RECORD_TYPES, "wildcard_probes": 1,
+                "max_qps": active.qps, "max_queries": queries,
+            }),
+            queries,
+        });
+        if chosen.len() < group.len() {
+            return (tasks, true);
+        }
+    }
+    (tasks, truncated)
+}
+
 async fn load_scope(pool: &Pool, id: Uuid) -> Result<Scope, RunError> {
     let row = pool
         .get()
@@ -429,6 +526,14 @@ pub(crate) async fn run(
             let names = permutations(config, &known, limit);
             let (tasks, cut) = plan_names(config, &names, &config.active);
             (tasks, cut, names.len(), 1)
+        }
+        MODULE_REVERSE_PTR => {
+            if config.networks.is_empty() {
+                return Err(RunError::Fail("no_seed_networks"));
+            }
+            let (tasks, cut) = plan_ptr(config, &config.active);
+            let addresses = tasks.iter().map(|task| task.queries).sum::<u64>() as usize;
+            (tasks, cut, addresses, 0)
         }
         _ => return Err(RunError::Fail("unknown_module")),
     };
@@ -688,6 +793,181 @@ mod tests {
                 )
                 .await
                 .is_err());
+        };
+        let outcome = tokio::spawn(result).await;
+        admin
+            .batch_execute(&format!("DROP SCHEMA {schema} CASCADE"))
+            .await
+            .unwrap();
+        outcome.unwrap();
+    }
+
+    #[test]
+    fn reverse_zones_cover_their_networks() {
+        let zone = |net: &str| reverse_zone(&net.parse().unwrap());
+        assert_eq!(zone("203.0.113.0/24"), "113.0.203.in-addr.arpa");
+        assert_eq!(zone("203.0.113.16/28"), "113.0.203.in-addr.arpa");
+        // /120 keeps 30 nibbles: 2001:0db8 followed by 22 zero nibbles.
+        assert_eq!(
+            zone("2001:db8::/120"),
+            format!("{}8.b.d.0.1.0.0.2.ip6.arpa", "0.".repeat(22))
+        );
+    }
+
+    #[test]
+    fn ptr_plans_split_networks_respect_exclusions_and_budget() {
+        let config = ScopeConfig {
+            networks: vec![
+                "203.0.112.0/23".parse().unwrap(),
+                "198.51.100.64/28".parse().unwrap(),
+                "2001:db8::/64".parse().unwrap(),
+            ],
+            excluded_cidrs: vec!["203.0.113.0/24".parse().unwrap()],
+            domains: ["example.com".into()].into(),
+            ..Default::default()
+        }
+        .normalize()
+        .unwrap();
+        let (pieces, skipped) = ptr_pieces(&config);
+        assert!(skipped, "an IPv6 /64 is too wide to sweep");
+        let names: Vec<String> = pieces.iter().map(ToString::to_string).collect();
+        assert_eq!(names, vec!["198.51.100.64/28", "203.0.112.0/24"]);
+
+        let (tasks, truncated) = plan_ptr(&config, &ActiveEnumeration::default());
+        assert!(truncated, "skipped networks are reported");
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0].queries, 16 + 256);
+        assert_eq!(
+            tasks[0].parents,
+            vec!["100.51.198.in-addr.arpa", "112.0.203.in-addr.arpa"]
+        );
+        assert_eq!(tasks[0].options["mode"], "ptr");
+        assert_eq!(tasks[0].options["max_queries"], 272);
+        assert_eq!(
+            tasks[0].options["cidrs"],
+            json!(["198.51.100.64/28", "203.0.112.0/24"])
+        );
+
+        let tight = ActiveEnumeration {
+            max_queries_per_run: 100,
+            ..Default::default()
+        };
+        let (tasks, truncated) = plan_ptr(&config, &tight);
+        assert!(truncated);
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0].queries, 16, "the /24 no longer fits the budget");
+    }
+
+    #[tokio::test]
+    #[ignore = "requires disposable STORAGE_TEST_DATABASE_URL"]
+    async fn ptr_tasks_are_valid_only_for_reverse_zones_while_enabled() {
+        let mut connection: tokio_postgres::Config = std::env::var("STORAGE_TEST_DATABASE_URL")
+            .unwrap()
+            .parse()
+            .unwrap();
+        let (admin, task) = connection.connect(tokio_postgres::NoTls).await.unwrap();
+        tokio::spawn(async move { task.await.unwrap() });
+        let schema = format!("ptr_{}", Uuid::new_v4().simple());
+        admin
+            .batch_execute(&format!("CREATE SCHEMA {schema}"))
+            .await
+            .unwrap();
+        connection.options(format!("-c search_path={schema}"));
+        let pool = Pool::builder(deadpool_postgres::Manager::new(
+            connection,
+            tokio_postgres::NoTls,
+        ))
+        .max_size(3)
+        .build()
+        .unwrap();
+        let init = concat!(env!("CARGO_MANIFEST_DIR"), "/source/database/init.sql");
+        let result = async move {
+            crate::db::init_database_table(&pool, init).await.unwrap();
+            let client = pool.get().await.unwrap();
+            client
+                .batch_execute(
+                    "INSERT INTO users(id,username,password,role) VALUES (42,'owner','unused',2)",
+                )
+                .await
+                .unwrap();
+            let mut config = ScopeConfig {
+                networks: vec!["203.0.113.0/24".parse().unwrap()],
+                ..Default::default()
+            };
+            config.active.authorized = true;
+            config.modules.reverse_ptr.enabled = true;
+            let config = config.normalize().unwrap();
+            let id = Uuid::now_v7();
+            client
+                .execute(
+                    "INSERT INTO domain_scope (id,name,owner_id,config) VALUES ($1,'t',42,$2)",
+                    &[&id, &json!(config)],
+                )
+                .await
+                .unwrap();
+            let metadata = json!({"domain_scope": {"scope_id": id, "revision": "1",
+                "stage": "enum", "module": "reverse_ptr"}});
+            let insert = |zones: Vec<&'static str>| {
+                let (client, metadata) = (&client, metadata.clone());
+                async move {
+                    let zones: Vec<String> = zones.into_iter().map(String::from).collect();
+                    client
+                        .query_one(
+                            "INSERT INTO scan_task (user_id,task_id,task_initiator,task_target,dns_targets,task_kind,
+                                 task_port,scan_profile,generation_strategy,generation_metadata)
+                             VALUES (42,$1,'system',ARRAY[]::INET[],$2,'dns','53','dns_enum','domain_scope',$3)
+                             RETURNING id",
+                            &[&Uuid::now_v7().to_string(), &zones, &metadata],
+                        )
+                        .await
+                        .unwrap()
+                        .get::<_, i32>(0)
+                }
+            };
+            let enabled = |task: i32| {
+                let client = &client;
+                async move {
+                    client
+                        .query_one(
+                            "SELECT dns_scan_task_enabled(t) FROM scan_task t WHERE id=$1",
+                            &[&task],
+                        )
+                        .await
+                        .unwrap()
+                        .get::<_, bool>(0)
+                }
+            };
+            let ptr = insert(vec!["113.0.203.in-addr.arpa"]).await;
+            let forward = insert(vec!["example.com"]).await;
+            let mixed = insert(vec!["113.0.203.in-addr.arpa", "example.com"]).await;
+            assert!(enabled(ptr).await);
+            assert!(
+                !enabled(forward).await,
+                "PTR sweeps only target reverse zones"
+            );
+            assert!(!enabled(mixed).await);
+            for patch in [
+                "jsonb_set(config, '{modules,reverse_ptr,enabled}', 'false')",
+                "jsonb_set(config, '{active,authorized}', 'false')",
+                "jsonb_set(config, '{networks}', '[]')",
+            ] {
+                client
+                    .execute(
+                        &format!("UPDATE domain_scope SET config={patch} WHERE id=$1"),
+                        &[&id],
+                    )
+                    .await
+                    .unwrap();
+                assert!(!enabled(ptr).await, "{patch}");
+                client
+                    .execute(
+                        "UPDATE domain_scope SET config=$2 WHERE id=$1",
+                        &[&id, &json!(config)],
+                    )
+                    .await
+                    .unwrap();
+                assert!(enabled(ptr).await, "restored after {patch}");
+            }
         };
         let outcome = tokio::spawn(result).await;
         admin

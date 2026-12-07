@@ -90,7 +90,21 @@ LANGUAGE SQL STABLE AS $$
         SELECT s.enabled AND s.deleted_at IS NULL
            AND u.disabled_at IS NULL AND u.deleted_at IS NULL
            AND s.revision::TEXT = task.generation_metadata #>> '{domain_scope,revision}'
-           AND CASE WHEN task.task_kind = 'dns' THEN
+           AND CASE WHEN task.task_kind = 'dns'
+                AND task.generation_metadata #>> '{domain_scope,module}' = 'reverse_ptr' THEN
+               -- PTR sweeps target reverse zones derived from the seed networks.
+               task.generation_metadata #>> '{domain_scope,stage}' = 'enum'
+               AND task.scan_profile = 'dns_enum'
+               AND s.config->>'mode' <> 'paused'
+               AND COALESCE(s.config #>> '{active,authorized}', 'false') = 'true'
+               AND COALESCE(s.config #>> '{modules,reverse_ptr,enabled}', 'false') = 'true'
+               AND jsonb_array_length(COALESCE(s.config->'networks', '[]'::JSONB)) > 0
+               AND cardinality(task.dns_targets) > 0
+               AND NOT EXISTS (
+                   SELECT 1 FROM unnest(task.dns_targets) d
+                   WHERE d !~ '\.(in-addr|ip6)\.arpa$' OR dns_domain_excluded(d)
+               )
+           WHEN task.task_kind = 'dns' THEN
                (s.config->>'mode' IN ('resolve', 'scan')
                 OR (task.generation_metadata #>> '{domain_scope,stage}' = 'enum'
                     AND task.scan_profile = 'dns_enum'
