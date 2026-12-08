@@ -82,7 +82,7 @@
 3. 后台作业完成后查看域名、子域名、同证书关联或证书通配模式。每条名称均能关联证书来源；域名链接仅查看当前用户已有完整 SAN 证据，不自动请求外部服务或递归发现。
 4. 选择最多 500 个具体域名执行“DNS 验证”。任务为现有 dns_records profile；通配模式不能直接提交，命中域名排除规则的目标禁止提交。重复提交同一作业中的域名复用已有任务。解析记录和状态在对应任务详情中查看。
 
-crt.sh endpoint 固定为 `https://crt.sh/`，需允许后端出站访问；读取系统 HTTPS 代理并保持证书校验和禁重定向。无需给扫描器新增协议。真正的 DNS 验证仍需要在线且支持 dns_records 的扫描器；进一步扫描解析 IP 时应使用现有扫描流程和 CIDR 授权策略。
+后端访问固定的 `https://crt.sh/`，校验 TLS 证书并禁止重定向。管理员可在「系统设置 → 域名发现出站代理」或「快速发现」配置和测试连接。快速发现和发现范围的 crt.sh 模块使用同一配置，默认跟随全局网络代理；全局使用系统代理时读取服务进程环境。可选直接连接或指定 HTTP、HTTPS、SOCKS5、SOCKS5H 代理。代理认证信息加密保存，指定代理失败时不会回退直连。DNS 验证仍由支持 dns_records 的扫描器执行。
 
 ## 关系与完整性
 
@@ -94,7 +94,7 @@ crt.sh endpoint 固定为 `https://crt.sh/`，需允许后端出站访问；读�
 
 ## 预算与恢复
 
-每个用户最多 3 个活动作业、每小时 20 次新作业，全局最多 100 个活动作业。进行中的同种子同模式作业会复用；成功/部分结果默认缓存 24 小时；强制刷新仍有 5 分钟同查询冷却。首次版本集中串行处理，单作业最长外部查询预算 100 秒，租约 3 分钟，最多尝试 3 次，按次数乘 30 秒退避。重启后过期租约可以恢复。
+每个用户最多 3 个活动作业、每小时 20 次新作业，全局最多 100 个活动作业。进行中的同种子同模式作业会复用；成功/部分结果默认缓存 24 小时；强制刷新仍有 5 分钟同查询冷却。每个作业内并行发出根域和子域搜索，取得证书 ID 后按并发上限下载证书。外部查询共享 100 秒作业预算，租约 3 分钟，最多尝试 3 次，按次数乘 30 秒退避。重启后过期租约可以恢复。
 
 在「运行策略 → 扫描与解析 → 发现与证据上限」查看或发布新上限，修改和恢复默认值都会生成修订。CLI 使用同一数据库、校验和修订历史。
 
@@ -102,18 +102,22 @@ crt.sh endpoint 固定为 `https://crt.sh/`，需允许后端出站访问；读�
 | --- | ---: | ---: |
 | 单次发现的去重名称数 `discovery_names` | 10,000 | 1–20,000 |
 | 每份快照的证书 SAN 名称总量 `certificate_names` | 20,000 | 1–40,000，至少等于 `discovery_names` |
+| 每个 crt.sh 搜索 JSON 响应大小 `ct_response_mib` | 32 MiB | 1–64 MiB |
+| 每个 crt.sh 搜索响应的处理行数 `ct_source_rows` | 50,000 | 1–100,000 |
+| 每份快照的证书记录数 `ct_certificates` | 1,000 | 1–2,000 |
+| 每个作业的 crt.sh 请求并发数 `ct_concurrency` | 8 | 1–16 |
 | 单条系统线索或 Web 技术栈证据摘录 `evidence_excerpt_bytes` | 1,024 字节 | 128–4,096 字节 |
 
 ```sh
 network_mapping_server --config ./config.toml limits show
-network_mapping_server --config ./config.toml limits set --discovery-names 15000 --certificate-names 30000 --change-reason '扩大域名发现快照'
+network_mapping_server --config ./config.toml limits set --ct-response-mib 48 --ct-certificates 1500 --ct-concurrency 8 --change-reason '扩大域名发现快照'
 network_mapping_server --config ./config.toml limits reset
 docker compose exec server /opt/network-mapping/bin/network_mapping_server --config-source env limits show
 ```
 
 每个作业在首次领取时固定上限，重试沿用该快照。新设置对后续领取的作业和后续技术证据处理生效。完成结果仍可按作业查询。需要用更高预算重新发现时，新建或强制刷新作业，仍受现有冷却约束。
 
-每个 JSON 响应最多 16 MiB，处理最多 20,000 条来源行。每作业最多保留 50 个证书记录，单证书下载最多 1 MiB。证书关系最多合并最近 20 个匹配快照，并采用当前名称和 SAN 预算。部分结果会标记名称、证书或来源处理预算。自动库存枚举分批读取，只有完整结果才能清理消失的候选。
+请求并发数设为 1 时串行请求。勾选补充完整 SAN 时，每个作业最多下载 100 张证书，每张最多 1 MiB。超过下载上限的证书仍保留搜索结果。每个候选域名最多附带 50 条证书引用。证书关系最多合并最近 20 个匹配快照，并采用当前证书记录、名称和 SAN 预算。部分结果会标记触达的上限。自动库存枚举分批读取，只有完整结果才能清理消失的候选。
 
 ## 存储与权限
 
