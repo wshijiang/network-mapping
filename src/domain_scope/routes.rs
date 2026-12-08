@@ -4,6 +4,7 @@ use super::{Error, Result, Viewer};
 use crate::admin::UserBaseI;
 use crate::audit::AuditContext;
 use crate::elasticsearch::ElasticsearchService;
+use crate::system_maintenance::SystemMaintenanceState;
 use actix_web::{HttpRequest, HttpResponse, http::StatusCode, web};
 use deadpool_postgres::Pool;
 use serde::{Deserialize, Serialize};
@@ -122,6 +123,7 @@ async fn create(
 async fn detail(
     req: HttpRequest,
     pool: web::Data<Pool>,
+    maintenance: web::Data<SystemMaintenanceState>,
     user: UserBaseI,
     id: web::Path<Uuid>,
 ) -> HttpResponse {
@@ -142,6 +144,13 @@ async fn detail(
                 .map(|row| row.get(0));
             scope["port_follow_up_enabled"] =
                 json!(policy.is_some_and(|policy| policy["enabled"] == true));
+            if let Ok(config) = store::Scope::from_row(&row) {
+                let paused = maintenance.snapshot().await.enabled;
+                match super::scheduler::dns_resolution_blocker(&client, &config, paused).await {
+                    Ok(blocker) => scope["dns_resolution_blocker"] = json!(blocker),
+                    Err(error) => tracing::warn!(event = "DomainScopeDnsStatusFailed", %error),
+                }
+            }
             Ok(scope)
         }
         .await,
