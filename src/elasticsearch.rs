@@ -2514,6 +2514,7 @@ impl ElasticsearchService {
             .collect::<Option<Vec<_>>>()
             .ok_or_else(|| "domain 搜索条件无效".to_owned())?;
         let contains = matches!(operator, "contains" | "not_contains");
+        let suffix = matches!(operator, "suffix" | "not_suffix");
         let mut seen_names = BTreeSet::new();
         let mut pending_names = BTreeSet::new();
         for value in values {
@@ -2530,7 +2531,14 @@ impl ElasticsearchService {
             }
             let names = pending_names.iter().cloned().collect::<Vec<_>>();
             pending_names.clear();
-            let name_query = if depth == 0 && contains {
+            let name_query = if depth == 0 && suffix {
+                // Require a dot before the suffix for descendants; also match the suffix itself.
+                let mut clauses = vec![json!({"terms": {"domain": names}})];
+                clauses.extend(names.iter().map(|name| {
+                    json!({"wildcard": {"domain": format!("*.{}", escape_es_wildcard(name))}})
+                }));
+                json!({"bool": {"should": clauses, "minimum_should_match": 1}})
+            } else if depth == 0 && contains {
                 let clauses = names
                     .iter()
                     .map(|name| {
@@ -2602,7 +2610,10 @@ impl ElasticsearchService {
         } else {
             json!({"terms": {"ip": addresses.into_iter().collect::<Vec<_>>()}})
         };
-        if matches!(operator, "not_eq" | "not_contains" | "not_in") {
+        if matches!(
+            operator,
+            "not_eq" | "not_contains" | "not_in" | "not_suffix"
+        ) {
             if positive.get("match_none").is_some() {
                 Ok(json!({"match_all": {}}))
             } else {
