@@ -234,6 +234,29 @@ mod tests {
                 let (filter, dns_elapsed) = service.resolve_search_filter("user", 7, domain_filter, &mut es_took_ms).await.unwrap();
                 assert_eq!(filter, json!({"terms": {"ip": ["192.0.2.1"]}}));
                 assert!(!dns_elapsed.is_zero());
+
+                for (domain, kind, ip, target) in [
+                    ("suffix.example.test", "A", Some("192.0.2.2"), None),
+                    ("api.suffix.example.test", "AAAA", Some("2001:db8::2"), None),
+                    ("alias.suffix.example.test", "CNAME", None, Some("edge.cdn.test")),
+                    ("edge.cdn.test", "A", Some("192.0.2.3"), None),
+                    ("child.edge.cdn.test", "A", Some("192.0.2.4"), None),
+                    ("notsuffix.example.test", "A", Some("192.0.2.5"), None),
+                    ("suffix.example.test.other.test", "A", Some("192.0.2.6"), None),
+                ] {
+                    let record = json!({"tenant_id": "default", "state": "active", "domain": domain,
+                        "record_type": kind, "ip": ip, "target_domain": target});
+                    service.send_json_request(ElasticsearchOperation::BulkWrite, Method::PUT,
+                        &format!("/{index}/_doc/{domain}?refresh=true"), |request| request.json(&record),
+                    ).await.unwrap();
+                }
+                for operator in ["suffix", "not_suffix"] {
+                    let marker = json!({"network_mapping_domain": {"operator": operator, "values": ["suffix.example.test"]}});
+                    let (filter, _) = service.resolve_search_filter("user", 7, marker, &mut es_took_ms).await.unwrap();
+                    let positive = json!({"terms": {"ip": ["192.0.2.2", "192.0.2.3", "2001:db8::2"]}});
+                    let expected = if operator == "suffix" { positive } else { json!({"bool": {"must_not": [positive]}}) };
+                    assert_eq!(filter, expected);
+                }
             }
         }).await;
         admin

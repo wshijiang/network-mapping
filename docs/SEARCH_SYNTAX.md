@@ -210,6 +210,13 @@ domain IN ("api.example.com", "www.example.com") AND service = "https"
 `domain:` 等同于包含匹配。支持 `=`、`!=`、`~`、`!~`、`IN` 和 `NOT IN`；不支持
 `EXISTS(domain)` 或范围比较。域名不允许写在 `has_endpoint(...)` 内。
 
+`domain.suffix = "example.com"` 按 DNS 标签边界匹配 `example.com` 及其任意层级的子域，例如 `api.dev.example.com`。测绘搜索从本地当前 DNS 记录查找这些名称，再沿用 A/AAAA 地址与 CNAME 链匹配端点。`domain.suffix:example.com` 是简写，也支持 `!=`、`IN` 和 `NOT IN`。较宽的查询触及 DNS 记录或 CNAME 上限时，可改用更具体的后缀。
+
+```text
+domain.suffix = "example.com" AND port = 443
+domain.suffix IN ("example.com", "example.net")
+```
+
 测绘结果与 IP 资产详情都通过 `domains` 字段返回当前 `A` 或 `AAAA` 记录指向该 IP 的域名。测绘结果中每个 IP 最多返回 8 个名称，资产详情最多返回 50 个。普通用户按 DNS 记录最后一次观察的任务归属读取，具有相应全局搜索或资产详情权限的用户可读取各自入口的全局 DNS 关联。
 
 域名搜索依赖 Elasticsearch DNS RR 索引。DNS 记录超过 10000 条、CNAME 链的唯一域名超过
@@ -228,6 +235,7 @@ domain IN ("api.example.com", "www.example.com") AND service = "https"
 |---|---|---|---|
 | `ip`、`network` | IP/CIDR | `=`、`!=`、`IN`、`NOT IN` | `network` 是 `ip` 的别名 |
 | `domain`、`dns.domain` | 域名 | `=`、`!=`、`~`、`!~`、`IN`、`NOT IN` | 经当前 A/AAAA 与 CNAME 链关联到 IP；仅 Elasticsearch |
+| `domain.suffix` | 域名后缀 | `=`、`!=`、`IN`、`NOT IN` | 按 DNS 标签边界匹配根域及子域，并关联对应 IP |
 | `asn` | 文本 | `=`、`!=`、`~`、`!~`、`IN`、`NOT IN` | `AS4134` 与 `4134` 精确匹配等价 |
 | `isp` | 文本 | `=`、`!=`、`~`、`!~`、`IN`、`NOT IN` | ISP 名称 |
 | `org`、`as_org` | 文本 | `=`、`!=`、`~`、`!~`、`IN`、`NOT IN` | AS 组织；`as_org` 是别名 |
@@ -731,6 +739,7 @@ GET /api/domain-assets/search?q=<语句>&scope=<范围 ID，可选>&sort=first_s
 | 字段 | 说明 |
 |---|---|
 | `domain`（`name`） | 域名，支持 `*.example.com` |
+| `domain.suffix` | 域名名称的后缀，包含根域本身与子域。支持 `=`、`!=`、`IN`、`NOT IN` |
 | `suffix`（`root`） | 所属根域 |
 | `label` | 域名标签 |
 | `status` | `candidate` / `resolved` / `unresolved` / `wildcard_only` / `stale` / `excluded` |
