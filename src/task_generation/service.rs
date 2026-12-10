@@ -1,4 +1,4 @@
-use super::{Policy, selector};
+use super::Policy;
 use crate::{
     admin::UserBaseI,
     audit::{AuditContext, AuditEvent},
@@ -326,9 +326,14 @@ pub(crate) async fn preview(
     maxmind: actix_web::web::Data<MaxMindState>,
 ) -> Result<Value> {
     policy.validate().map_err(Error::bad)?;
-    tokio::task::spawn_blocking(move || {
-        let catalogue=selector::compile(&policy,&global,&maxmind).map_err(Error::bad)?;
-        let samples=(0..catalogue.task_count.min(10)).map(|i|catalogue.target(&policy,i).map(|n|n.to_string())).collect::<std::result::Result<Vec<_>,_>>().map_err(Error::bad)?;
-        Ok(json!({"total_tasks":catalogue.total_tasks,"total_addresses":catalogue.total_addresses,"snapshot":catalogue.snapshot,"data_versions":catalogue.data_versions,"block_count":catalogue.blocks.len(),"samples":samples,"exact":true,"preview_only":true}))
-    }).await.map_err(|_|Error::bad("目标范围预览失败"))?
+    let catalogue = super::resources::compile(policy.clone(), global, maxmind)
+        .await
+        .map_err(Error::bad)?;
+    let samples = (0..catalogue.task_count.min(10))
+        .map(|i| catalogue.target(&policy, i).map(|n| n.to_string()))
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(Error::bad)?;
+    Ok(
+        json!({"total_tasks":catalogue.total_tasks,"total_addresses":catalogue.total_addresses,"snapshot":catalogue.snapshot,"data_versions":catalogue.data_versions,"block_count":catalogue.blocks.len(),"samples":samples,"exact":true,"preview_only":true}),
+    )
 }

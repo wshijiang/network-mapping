@@ -1,5 +1,6 @@
 //! Scanner-bound inventory generation. Policies never expand platform-authorized ranges.
 mod data;
+mod resources;
 mod routes;
 mod selector;
 mod service;

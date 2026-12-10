@@ -257,26 +257,37 @@ async fn daily_budgets_use_saved_timezone_with_exact_boundaries_and_dst() {
             .unwrap();
         }
         assert_eq!(
-            worker::daily_usage(&tx, "a", Some(instant.parse().unwrap()))
+            worker::daily_usage(&tx, "a", Some(instant.parse().unwrap()), true)
                 .await
                 .unwrap(),
             [2, 512, 5, 1280],
             "{zone}"
         );
         assert_eq!(
-            worker::daily_usage(&tx, "a", Some(start)).await.unwrap(),
+            worker::daily_usage(&tx, "a", Some(instant.parse().unwrap()), false)
+                .await
+                .unwrap(),
+            [2, 512, 0, 0],
+            "scanner-only aggregation keeps timezone boundaries: {zone}"
+        );
+        assert_eq!(
+            worker::daily_usage(&tx, "a", Some(start), true)
+                .await
+                .unwrap(),
             [2, 512, 5, 1280],
             "inclusive midnight: {zone}"
         );
         assert_eq!(
-            worker::daily_usage(&tx, "a", Some(end)).await.unwrap(),
+            worker::daily_usage(&tx, "a", Some(end), true)
+                .await
+                .unwrap(),
             [100, 25600, 100, 25600],
             "exclusive next midnight: {zone}"
         );
         if zone == "Asia/Shanghai" {
             tx.execute("UPDATE runtime_configuration SET document='{\"timezone\":\"UTC\"}' WHERE namespace='general'",&[]).await.unwrap();
             assert_eq!(
-                worker::daily_usage(&tx, "a", Some(instant.parse().unwrap()))
+                worker::daily_usage(&tx, "a", Some(instant.parse().unwrap()), true)
                     .await
                     .unwrap(),
                 [101, 25856, 101, 25856],
@@ -289,7 +300,7 @@ async fn daily_budgets_use_saved_timezone_with_exact_boundaries_and_dst() {
             .await
             .unwrap();
             assert_eq!(
-                worker::daily_usage(&tx, "a", Some(instant.parse().unwrap()))
+                worker::daily_usage(&tx, "a", Some(instant.parse().unwrap()), true)
                     .await
                     .unwrap(),
                 [2, 512, 5, 1280],
@@ -607,8 +618,8 @@ async fn policies_bindings_generation_claims_revision_and_budget_are_isolated() 
     let maxmind = web::Data::new(crate::maxmind::MaxMindState::from_directory(
         "/tmp/nm-no-generation-mmdb",
     ));
-    let mut cache = std::collections::HashMap::new();
-    let mut other_cache = std::collections::HashMap::new();
+    let mut cache = resources::CatalogueCache::default();
+    let mut other_cache = resources::CatalogueCache::default();
     let (first, second) = tokio::join!(
         worker::tick(&pool, &maxmind, &g, &mut cache),
         worker::tick(&pool, &maxmind, &g, &mut other_cache)

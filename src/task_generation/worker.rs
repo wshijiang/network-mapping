@@ -1,5 +1,6 @@
 use super::{
     Policy, hash,
+    resources::{self, CatalogueCache},
     selector::{self, Catalogue},
     service,
 };
@@ -10,7 +11,10 @@ use crate::{
 use actix_web::web;
 use deadpool_postgres::Pool;
 use serde_json::{Value, json};
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 use uuid::Uuid;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
@@ -27,6 +31,7 @@ pub(super) async fn daily_usage(
     tx: &tokio_postgres::Transaction<'_>,
     scanner: &str,
     instant: Option<chrono::DateTime<chrono::Utc>>,
+    platform_totals: bool,
 ) -> Result<[i64; 4]> {
     let row = tx
         .query_one(
@@ -41,9 +46,11 @@ pub(super) async fn daily_usage(
             )
             SELECT COALESCE(SUM(generated) FILTER(WHERE scanner_id=$1),0)::BIGINT,
                 COALESCE(SUM(addresses) FILTER(WHERE scanner_id=$1),0)::BIGINT,
-                COALESCE(SUM(generated),0)::BIGINT,COALESCE(SUM(addresses),0)::BIGINT
-            FROM task_generation_run,bounds WHERE created_at>=start_at AND created_at<end_at",
-            &[&scanner, &instant, &crate::system_time::DEFAULT_TIMEZONE],
+                CASE WHEN $4 THEN COALESCE(SUM(generated),0)::BIGINT ELSE 0::BIGINT END,
+                CASE WHEN $4 THEN COALESCE(SUM(addresses),0)::BIGINT ELSE 0::BIGINT END
+            FROM task_generation_run,bounds WHERE created_at>=start_at AND created_at<end_at
+                AND ($4::BOOLEAN OR scanner_id=$1)",
+            &[&scanner, &instant, &crate::system_time::DEFAULT_TIMEZONE, &platform_totals],
         )
         .await?;
     Ok([row.get(0), row.get(1), row.get(2), row.get(3)])
@@ -55,7 +62,7 @@ pub(crate) async fn run(
     config: RuntimeConfig<AutomaticTargetConfig>,
     maintenance: web::Data<SystemMaintenanceState>,
 ) {
-    let mut cache = HashMap::new();
+    let mut cache = CatalogueCache::default();
     loop {
         match data.refresh().await {
             Ok(true) => cache.clear(),
@@ -76,14 +83,29 @@ pub(crate) async fn tick(
     pool: &Pool,
     maxmind: &web::Data<MaxMindState>,
     global: &AutomaticTargetConfig,
-    cache: &mut HashMap<String, Arc<Catalogue>>,
+    cache: &mut CatalogueCache,
 ) -> Result<()> {
-    let c = pool.get().await?;
+    let round_started = Instant::now();
+    let mut c = pool.get().await?;
     c.execute("DELETE FROM task_generation_run WHERE id IN (SELECT id FROM task_generation_run WHERE created_at<NOW()-INTERVAL '90 days' ORDER BY created_at LIMIT 1000)",&[]).await?;
     c.execute("DELETE FROM task_generation_catalogue WHERE id IN (SELECT c.id FROM task_generation_catalogue c WHERE c.created_at<NOW()-INTERVAL '90 days' AND NOT EXISTS(SELECT 1 FROM scan_task t WHERE t.generation_snapshot=c.id) ORDER BY c.created_at LIMIT 20)",&[]).await?;
+    {
+        // This checks all bindings; doing it in every scanner refill made a
+        // round quadratic in the number of scanners and queued tasks.
+        let tx = c.transaction().await?;
+        tx.query_one("SELECT pg_advisory_xact_lock($1)", &[&GENERATION_LOCK])
+            .await?;
+        service::cancel_pending(&tx).await?;
+        tx.commit().await?;
+    }
     let rows=c.query("SELECT b.scanner_id,b.policy_id,b.policy_revision,b.task_revision,r.document FROM scanner_generation_binding b JOIN task_generation_policy p ON p.id=b.policy_id JOIN task_generation_policy_revision r ON r.policy_id=b.policy_id AND r.revision=b.policy_revision WHERE b.mode='custom' AND NOT p.archived AND NOT b.paused AND b.next_run_at<=NOW() ORDER BY b.next_run_at,b.scanner_id LIMIT 100", &[]).await?;
     drop(c);
-    for row in rows {
+    for (visited, row) in rows.into_iter().enumerate() {
+        // A soft wall-time budget also bounds background DB work on slower
+        // machines. Always make progress on one binding; never preempt a TX.
+        if visited > 0 && round_started.elapsed() >= Duration::from_millis(250) {
+            break;
+        }
         let scanner: String = row.get("scanner_id");
         let mut policy: Policy = match serde_json::from_value(row.get("document")) {
             Ok(policy) => policy,
@@ -107,29 +129,15 @@ pub(crate) async fn tick(
         let catalogue = match versions {
             Err(error) => Err(error),
             Ok(versions) => {
-                let key = hash(&(
-                    &policy,
-                    &global.authorized_cidrs,
-                    &global.ipv6_authorized_cidrs,
-                    &global.excluded_cidrs,
-                    &global.ipv6_excluded_cidrs,
-                    &versions,
-                ));
+                let key = resources::cache_key(&policy, global, &versions);
                 if let Some(catalogue) = cache.get(&key) {
-                    Ok(catalogue.clone())
+                    Ok(catalogue)
                 } else {
                     let policy = policy.clone();
                     let global = global.clone();
                     let maxmind = maxmind.clone();
-                    match tokio::task::spawn_blocking(move || {
-                        selector::compile(&policy, &global, &maxmind)
-                    })
-                    .await?
-                    {
+                    match resources::compile(policy, global, maxmind).await {
                         Ok(catalogue) => {
-                            if cache.len() >= 64 {
-                                cache.clear();
-                            }
                             let catalogue = Arc::new(catalogue);
                             cache.insert(key, catalogue.clone());
                             Ok(catalogue)
@@ -212,12 +220,20 @@ async fn refill(
         return Ok(());
     }
     tx.execute("UPDATE scanner_generation_binding SET next_run_at=NOW()+$2::BIGINT*INTERVAL '1 second' WHERE scanner_id=$1", &[&scanner,&policy.interval_seconds]).await?;
-    tx.execute(
-        "INSERT INTO task_generation_catalogue(id,document) VALUES($1,$2) ON CONFLICT DO NOTHING",
-        &[&catalogue.snapshot, &serde_json::to_value(catalogue)?],
-    )
-    .await?;
-    service::cancel_pending(&tx).await?;
+    if tx
+        .query_opt(
+            "SELECT 1 FROM task_generation_catalogue WHERE id=$1",
+            &[&catalogue.snapshot],
+        )
+        .await?
+        .is_none()
+    {
+        // Avoid serializing/sending thousands of CIDRs again on every refill.
+        tx.execute(
+            "INSERT INTO task_generation_catalogue(id,document) VALUES($1,$2) ON CONFLICT DO NOTHING",
+            &[&catalogue.snapshot, &serde_json::to_value(catalogue)?],
+        ).await?;
+    }
     let superseded=tx.query("UPDATE scan_task_execution e SET execution_status='cancelled',task_end_time=(EXTRACT(EPOCH FROM clock_timestamp())*1000)::BIGINT,failure_reason='generation catalogue superseded' FROM scan_task t WHERE e.task_id=t.id AND e.execution_status='pending' AND t.generation_binding_id=$1 AND t.generation_snapshot IS DISTINCT FROM $2 RETURNING e.task_id", &[&scanner,&catalogue.snapshot]).await?;
     for row in superseded {
         crate::scan_control::dispatch::refresh_task_aggregate(&tx, row.get(0)).await?;
@@ -234,7 +250,21 @@ async fn refill(
         mut addresses_today,
         mut platform_tasks,
         mut platform_addresses,
-    ] = daily_usage(&tx, scanner, None).await?;
+    ] = if policy.daily_task_limit == 0
+        && policy.daily_address_limit == 0
+        && global.scanner_daily_task_limit == 0
+        && global.scanner_daily_address_limit == 0
+    {
+        [0; 4]
+    } else {
+        daily_usage(
+            &tx,
+            scanner,
+            None,
+            global.scanner_daily_task_limit > 0 || global.scanner_daily_address_limit > 0,
+        )
+        .await?
+    };
     let now = crate::clock::get_unix_epoch_ms();
     for family in ["ipv4", "ipv6"] {
         let blocks = catalogue
@@ -243,8 +273,14 @@ async fn refill(
             .filter(|n| n.addr().is_ipv4() == (family == "ipv4"))
             .copied()
             .collect::<Vec<_>>();
-        let mut family_catalogue = catalogue.clone();
-        family_catalogue.blocks = blocks;
+        let mut family_catalogue = Catalogue {
+            blocks,
+            task_count: 0,
+            total_tasks: catalogue.total_tasks.clone(),
+            total_addresses: catalogue.total_addresses.clone(),
+            snapshot: catalogue.snapshot.clone(),
+            data_versions: catalogue.data_versions.clone(),
+        };
         family_catalogue.task_count =
             family_catalogue
                 .blocks

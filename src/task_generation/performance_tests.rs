@@ -3,6 +3,59 @@ use super::{Policy, selector, worker};
 use crate::{config::AutomaticTargetConfig, maxmind::MaxMindState};
 use std::time::{Duration, Instant};
 
+struct CpuMark {
+    start: Instant,
+    ticks: Option<u64>,
+    pids: Vec<u32>,
+    hz: f64,
+}
+impl CpuMark {
+    fn ticks(pids: &[u32]) -> Option<u64> {
+        pids.iter().try_fold(0, |total, pid| {
+            let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+            let fields = stat
+                .rsplit_once(')')?
+                .1
+                .split_whitespace()
+                .collect::<Vec<_>>();
+            Some(
+                total
+                    + fields.get(11)?.parse::<u64>().ok()?
+                    + fields.get(12)?.parse::<u64>().ok()?,
+            )
+        })
+    }
+    fn new(pids: Vec<u32>) -> Self {
+        static HZ: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+        let hz = *HZ.get_or_init(|| {
+            std::process::Command::new("getconf")
+                .arg("CLK_TCK")
+                .output()
+                .ok()
+                .and_then(|o| String::from_utf8(o.stdout).ok()?.trim().parse().ok())
+                .unwrap_or(100.0)
+        });
+        let ticks = Self::ticks(&pids);
+        Self {
+            start: Instant::now(),
+            ticks,
+            pids,
+            hz,
+        }
+    }
+    fn process() -> Self {
+        Self::new(vec![std::process::id()])
+    }
+    fn report(&self) -> serde_json::Value {
+        let wall = self.start.elapsed().as_secs_f64();
+        let cpu = self
+            .ticks
+            .zip(Self::ticks(&self.pids))
+            .map(|(a, b)| b.saturating_sub(a) as f64 / self.hz);
+        serde_json::json!({"cpu_ms":cpu.map(|c|c*1000.0),"wall_ms":wall*1000.0,"tick_resolution_ms":1000.0/self.hz,"one_core_percent":cpu.filter(|_|wall>=10.0/self.hz).map(|c|100.0*c/wall)})
+    }
+}
+
 fn timing(samples: &mut [Duration]) -> serde_json::Value {
     samples.sort_unstable();
     serde_json::json!({
@@ -146,9 +199,26 @@ pub(super) async fn calendar_fixture() -> deadpool_postgres::Object {
     // Temporary tables shadow production names; all writes remain session-local.
     c.batch_execute("CREATE TEMP TABLE runtime_configuration(namespace TEXT PRIMARY KEY, document JSONB NOT NULL);
         CREATE TEMP TABLE task_generation_run(scanner_id TEXT NOT NULL,generated INTEGER NOT NULL,addresses BIGINT NOT NULL,created_at TIMESTAMPTZ NOT NULL);
-        CREATE INDEX ON task_generation_run(created_at) INCLUDE(generated,addresses);")
+        CREATE INDEX ON task_generation_run(created_at) INCLUDE(generated,addresses);
+        CREATE INDEX ON task_generation_run(scanner_id,created_at);")
         .await.unwrap();
     c
+}
+
+async fn drain_due(
+    pool: &deadpool_postgres::Pool,
+    data: &actix_web::web::Data<MaxMindState>,
+    global: &AutomaticTargetConfig,
+    cache: &mut super::resources::CatalogueCache,
+) -> usize {
+    for rounds in 1..=200 {
+        worker::tick(pool, data, global, cache).await.unwrap();
+        let due:i64=pool.get().await.unwrap().query_one("SELECT COUNT(*) FROM scanner_generation_binding WHERE NOT paused AND mode='custom' AND next_run_at<=NOW()",&[]).await.unwrap().get(0);
+        if due == 0 {
+            return rounds;
+        }
+    }
+    panic!("background rounds did not finish due bindings");
 }
 
 #[tokio::test]
@@ -156,6 +226,11 @@ pub(super) async fn calendar_fixture() -> deadpool_postgres::Object {
 async fn daily_budget_aggregation_performance() {
     let mut c = calendar_fixture().await;
     let tx = c.transaction().await.unwrap();
+    let pid: i32 = tx
+        .query_one("SELECT pg_backend_pid()", &[])
+        .await
+        .unwrap()
+        .get(0);
     tx.execute(
         "INSERT INTO runtime_configuration VALUES('general','{\"timezone\":\"Asia/Shanghai\"}')",
         &[],
@@ -170,18 +245,28 @@ async fn daily_budget_aggregation_performance() {
         tx.batch_execute("ANALYZE task_generation_run")
             .await
             .unwrap();
-        let mut samples = vec![];
-        for _ in 0..100 {
-            let start = Instant::now();
-            let usage = worker::daily_usage(&tx, "scanner-0", None).await.unwrap();
-            samples.push(start.elapsed());
-            assert!(usage[3] > 0);
-            assert_eq!(usage[3], usage[2] * 256);
+        for platform in [false, true] {
+            let client_cpu = CpuMark::process();
+            let database_cpu = CpuMark::new(vec![pid as u32]);
+            let mut samples = vec![];
+            for _ in 0..100 {
+                let start = Instant::now();
+                let usage = worker::daily_usage(&tx, "scanner-0", None, platform)
+                    .await
+                    .unwrap();
+                samples.push(start.elapsed());
+                assert!(usage[1] > 0);
+                assert_eq!(usage[1], usage[0] * 256);
+                if platform {
+                    assert!(usage[3] > 0);
+                    assert_eq!(usage[3], usage[2] * 256);
+                }
+            }
+            println!(
+                "generation_benchmark {}",
+                serde_json::json!({"phase":"daily_budget_query", "scope":if platform {"platform"} else {"scanner"}, "history_rows":rows,"timing":timing(&mut samples),"client_cpu":client_cpu.report(),"database_cpu":database_cpu.report()})
+            );
         }
-        println!(
-            "generation_benchmark {}",
-            serde_json::json!({"phase":"daily_budget_query", "history_rows":rows,"timing":timing(&mut samples)})
-        );
     }
     tx.rollback().await.unwrap();
 }
@@ -191,7 +276,7 @@ async fn daily_budget_aggregation_performance() {
 async fn scanner_refill_performance() {
     use actix_web::web;
     use deadpool_postgres::{Manager, Pool};
-    use std::{collections::HashMap, sync::Arc};
+
     use uuid::Uuid;
     let mut config: tokio_postgres::Config = std::env::var("STORAGE_TEST_DATABASE_URL")
         .unwrap()
@@ -251,14 +336,37 @@ async fn scanner_refill_performance() {
     let maxmind = web::Data::new(MaxMindState::from_directory(
         tempfile::tempdir().unwrap().path(),
     ));
+    let mut pids = vec![
+        c.query_one("SELECT pg_backend_pid()", &[])
+            .await
+            .unwrap()
+            .get::<_, i32>(0) as u32,
+    ];
+    let mut connections = vec![];
+    for _ in 0..3 {
+        let connection = pool.get().await.unwrap();
+        pids.push(
+            connection
+                .query_one("SELECT pg_backend_pid()", &[])
+                .await
+                .unwrap()
+                .get::<_, i32>(0) as u32,
+        );
+        connections.push(connection);
+    }
+    drop(connections);
     for count in [10, 50, 100] {
         c.batch_execute("DELETE FROM scan_task_execution; DELETE FROM scan_task; DELETE FROM task_generation_run; DELETE FROM task_generation_state").await.unwrap();
         let active = &scanners[..count];
         c.execute("UPDATE scanner_generation_binding SET paused=NOT(scanner_id=ANY($1::TEXT[])),next_run_at=NOW()", &[&active]).await.unwrap();
-        let mut cache = HashMap::<String, Arc<selector::Catalogue>>::new();
+        let mut cache = super::resources::CatalogueCache::default();
+        let client_cpu = CpuMark::process();
+        let database_cpu = CpuMark::new(pids.clone());
         let start = Instant::now();
-        worker::tick(&pool, &maxmind, &g, &mut cache).await.unwrap();
+        let cold_rounds = drain_due(&pool, &maxmind, &g, &mut cache).await;
         let cold = start.elapsed();
+        let cold_client_cpu = client_cpu.report();
+        let cold_database_cpu = database_cpu.report();
         let total: i64 = c
             .query_one("SELECT COUNT(*) FROM scan_task", &[])
             .await
@@ -271,9 +379,13 @@ async fn scanner_refill_performance() {
         )
         .await
         .unwrap();
+        let client_cpu = CpuMark::process();
+        let database_cpu = CpuMark::new(pids.clone());
         let start = Instant::now();
-        worker::tick(&pool, &maxmind, &g, &mut cache).await.unwrap();
+        let warm_rounds = drain_due(&pool, &maxmind, &g, &mut cache).await;
         let warm = start.elapsed();
+        let warm_client_cpu = client_cpu.report();
+        let warm_database_cpu = database_cpu.report();
         let total: i64 = c
             .query_one("SELECT COUNT(*) FROM scan_task", &[])
             .await
@@ -282,10 +394,153 @@ async fn scanner_refill_performance() {
         assert_eq!(total, count as i64, "full queues must not duplicate tasks");
         println!(
             "generation_benchmark {}",
-            serde_json::json!({"phase":"scanner_refill","scanners":count,"generated":total,"cold_tick_ms":cold.as_secs_f64()*1000.0,"full_queue_tick_ms":warm.as_secs_f64()*1000.0,"catalogue_cache_entries":cache.len()})
+            serde_json::json!({"phase":"scanner_refill","scanners":count,"generated":total,"cold_sweep_ms":cold.as_secs_f64()*1000.0,"full_queue_sweep_ms":warm.as_secs_f64()*1000.0,"cold_rounds":cold_rounds,"warm_rounds":warm_rounds,"catalogue_cache_entries":cache.len(),"cold_client_cpu":cold_client_cpu,"cold_database_cpu":cold_database_cpu,"warm_client_cpu":warm_client_cpu,"warm_database_cpu":warm_database_cpu})
         );
     }
+    // A large shared directory with different scan plans exercises real cache
+    // reuse and avoids benchmarking only trivial single-address catalogues.
+    c.batch_execute("DELETE FROM scan_task_execution; DELETE FROM scan_task; DELETE FROM task_generation_run; DELETE FROM task_generation_state").await.unwrap();
+    let wide = AutomaticTargetConfig {
+        authorized_cidrs: vec!["0.0.0.0/0".into()],
+        ipv6_authorized_cidrs: vec!["::/0".into()],
+        ..Default::default()
+    };
+    c.execute(
+        "UPDATE runtime_configuration SET document=$1 WHERE namespace='automatic_target'",
+        &[&serde_json::to_value(&wide).unwrap()],
+    )
+    .await
+    .unwrap();
+    for (n, scanner) in scanners.iter().enumerate() {
+        let p = Policy {
+            asns: vec![15169],
+            locations: vec![super::Location {
+                country: "US".into(),
+                ..Default::default()
+            }],
+            ports: (10000 + n).to_string(),
+            pending_low_watermark: 1,
+            pending_high_watermark: 1,
+            max_data_age_days: 3650,
+            ..Default::default()
+        };
+        c.execute("UPDATE task_generation_policy_revision r SET document=$1 FROM scanner_generation_binding b WHERE b.scanner_id=$2 AND r.policy_id=b.policy_id", &[&serde_json::to_value(&p).unwrap(),scanner]).await.unwrap();
+    }
+    c.execute(
+        "UPDATE scanner_generation_binding SET paused=false,next_run_at=NOW()",
+        &[],
+    )
+    .await
+    .unwrap();
+    let real_data = web::Data::new(MaxMindState::from_directory(
+        std::env::var("GENERATION_MMDB_DIRECTORY").unwrap(),
+    ));
+    let mut cache = super::resources::CatalogueCache::default();
+    let cold_cpu = CpuMark::process();
+    let cold_database_cpu = CpuMark::new(pids.clone());
+    let cold_rounds = drain_due(&pool, &real_data, &wide, &mut cache).await;
+    let cold_report = cold_cpu.report();
+    let cold_db_report = cold_database_cpu.report();
+    let warm_cpu = CpuMark::process();
+    let warm_database_cpu = CpuMark::new(pids);
+    let mut samples = vec![];
+    let mut rounds = 0;
+    for _ in 0..5 {
+        c.execute(
+            "UPDATE scanner_generation_binding SET next_run_at=NOW()",
+            &[],
+        )
+        .await
+        .unwrap();
+        let start = Instant::now();
+        rounds += drain_due(&pool, &real_data, &wide, &mut cache).await;
+        samples.push(start.elapsed());
+    }
+    let warm_report = warm_cpu.report();
+    let warm_db_report = warm_database_cpu.report();
+    let total: i64 = c
+        .query_one("SELECT COUNT(*) FROM scan_task", &[])
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(total, 200);
+    assert_eq!(cache.len(), 1);
+    println!(
+        "generation_benchmark {}",
+        serde_json::json!({"phase":"large_shared_directory_refill","scanners":100,"generated":total,"cold_client_cpu":cold_report,"cold_database_cpu":cold_db_report,"warm_client_cpu":warm_report,"warm_database_cpu":warm_db_report,"cold_rounds":cold_rounds,"warm_rounds":rounds,"warm_sweeps":5,"warm_sweep_timing":timing(&mut samples),"cache_entries":cache.len()})
+    );
     c.batch_execute(&format!("DROP SCHEMA {schema} CASCADE"))
         .await
         .unwrap();
+}
+
+#[tokio::test]
+#[ignore = "CPU contention check; requires GENERATION_MMDB_DIRECTORY; run alone or single-threaded"]
+async fn governed_previews_and_cached_catalogues_cpu_performance() {
+    use super::resources;
+    use actix_web::web;
+    use std::sync::Arc;
+    let maxmind = web::Data::new(MaxMindState::from_directory(
+        std::env::var("GENERATION_MMDB_DIRECTORY").unwrap(),
+    ));
+    let global = AutomaticTargetConfig {
+        authorized_cidrs: vec!["0.0.0.0/0".into()],
+        ipv6_authorized_cidrs: vec!["::/0".into()],
+        ..Default::default()
+    };
+    let policy = Policy {
+        asns: vec![15169],
+        locations: vec![super::Location {
+            country: "US".into(),
+            ..Default::default()
+        }],
+        max_data_age_days: 3650,
+        ..Default::default()
+    };
+    maxmind.generation_asn_networks(&policy.asns, &[]).unwrap();
+    let cpu = CpuMark::process();
+    let mut tasks = vec![];
+    for _ in 0..8 {
+        let (p, g, m) = (policy.clone(), global.clone(), maxmind.clone());
+        tasks.push(tokio::spawn(async move {
+            resources::compile(p, g, m).await.unwrap()
+        }));
+    }
+    for task in tasks {
+        assert!(task.await.unwrap().task_count > 0);
+    }
+    let report = cpu.report();
+    assert!(
+        report["one_core_percent"].as_f64().is_none_or(|v| v < 65.0),
+        "{report}"
+    );
+    println!(
+        "generation_benchmark {}",
+        serde_json::json!({"phase":"governed_concurrent_previews","requests":8,"cpu":report})
+    );
+
+    let versions = maxmind.generation_versions(&policy).unwrap();
+    let key = resources::cache_key(&policy, &global, &versions);
+    let catalogue = Arc::new(
+        resources::compile(policy.clone(), global.clone(), maxmind)
+            .await
+            .unwrap(),
+    );
+    let mut cache = resources::CatalogueCache::default();
+    cache.insert(key, catalogue);
+    let cpu = CpuMark::process();
+    for n in 0..2000 {
+        let mut next = policy.clone();
+        next.daily_task_limit = n % 100;
+        next.ports = if n % 2 == 0 { "80" } else { "443" }.into();
+        let key = resources::cache_key(&next, &global, &versions);
+        assert!(
+            cache.get(&key).is_some(),
+            "non-selection settings must not rebuild a directory"
+        );
+    }
+    println!(
+        "generation_benchmark {}",
+        serde_json::json!({"phase":"catalogue_cache_hits","lookups":2000,"rebuilds":0,"cpu":cpu.report(),"entries":cache.len()})
+    );
 }
