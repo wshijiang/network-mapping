@@ -33,6 +33,16 @@ pub struct MaxMindState {
     asn: Option<Reader<Vec<u8>>>,
 }
 
+/// Exact database-record boundaries used by generation, unlike display enrichment.
+#[derive(Default, Clone, Debug)]
+pub(crate) struct GenerationIntel {
+    pub coverage: Vec<ipnet::IpNet>,
+    pub asn: Option<u32>,
+    pub country: Option<String>,
+    pub region: Option<String>,
+    pub city_id: Option<u32>,
+}
+
 #[derive(Debug, Default)]
 pub struct RefreshIpIntelReport {
     pub scanned: usize,
@@ -41,6 +51,115 @@ pub struct RefreshIpIntelReport {
 }
 
 impl MaxMindState {
+    pub(crate) fn generation_database_presence(&self) -> [bool; 3] {
+        [
+            self.city.is_some(),
+            self.country.is_some(),
+            self.asn.is_some(),
+        ]
+    }
+    pub(crate) fn generation_versions(
+        &self,
+        policy: &crate::task_generation::Policy,
+    ) -> Result<serde_json::Value, String> {
+        let needs_asn = !policy.asns.is_empty() || !policy.excluded_asns.is_empty();
+        let locations = policy.locations.iter().chain(&policy.excluded_locations);
+        let needs_city = locations
+            .clone()
+            .any(|l| l.region.is_some() || l.city_id.is_some());
+        let needs_geo = locations.count() > 0;
+        let mut versions = serde_json::Map::new();
+        for (needed, kind, reader) in [
+            (needs_asn, "asn", self.asn.as_ref()),
+            (
+                needs_geo,
+                "location",
+                if needs_city {
+                    self.city.as_ref()
+                } else {
+                    self.city.as_ref().or(self.country.as_ref())
+                },
+            ),
+        ] {
+            if !needed {
+                continue;
+            }
+            let reader = reader.ok_or_else(|| format!("缺少 {kind} 地理/ASN 数据库"))?;
+            let now = crate::clock::get_unix_epoch_ms().max(0) as u64 / 1000;
+            if now.saturating_sub(reader.metadata.build_epoch)
+                > u64::from(policy.max_data_age_days) * 86400
+            {
+                return Err(format!("{kind} 数据库已超过策略允许的数据有效期"));
+            }
+            versions.insert(kind.into(), serde_json::json!({"database_type":reader.metadata.database_type,"build_epoch":reader.metadata.build_epoch}));
+        }
+        Ok(serde_json::Value::Object(versions))
+    }
+
+    pub(crate) fn generation_lookup(
+        &self,
+        ip: IpAddr,
+        policy: &crate::task_generation::Policy,
+    ) -> Result<GenerationIntel, String> {
+        let mut intel = GenerationIntel::default();
+        let mut boundary = |reader: &Reader<Vec<u8>>| -> Result<(), String> {
+            let result = reader.lookup(ip).map_err(|_| "目标归属数据库查询失败")?;
+            let net: ipnet::IpNet = result
+                .network()
+                .map_err(|_| "目标归属数据库网段无效")?
+                .to_string()
+                .parse()
+                .map_err(|_| "目标归属数据库网段无效")?;
+            // An IPv6-only database can return ::/0 for an IPv4 miss.
+            if net.addr().is_ipv4() == ip.is_ipv4() {
+                intel.coverage.push(net);
+            }
+            Ok(())
+        };
+        if !policy.asns.is_empty() || !policy.excluded_asns.is_empty() {
+            let reader = self.asn.as_ref().ok_or("缺少 ASN 数据库")?;
+            boundary(reader)?;
+            intel.asn = reader
+                .lookup(ip)
+                .map_err(|_| "ASN 查询失败")?
+                .decode::<geoip2::Asn>()
+                .map_err(|_| "ASN 数据解码失败")?
+                .and_then(|a| a.autonomous_system_number);
+        }
+        if !policy.locations.is_empty() || !policy.excluded_locations.is_empty() {
+            if let Some(reader) = &self.city {
+                boundary(reader)?;
+                if let Some(record) = reader
+                    .lookup(ip)
+                    .map_err(|_| "地理查询失败")?
+                    .decode::<geoip2::City>()
+                    .map_err(|_| "地理数据解码失败")?
+                {
+                    intel.country = record.country.iso_code.map(str::to_owned);
+                    intel.region = record
+                        .subdivisions
+                        .first()
+                        .and_then(|s| s.iso_code)
+                        .map(str::to_owned);
+                    intel.city_id = record.city.geoname_id;
+                }
+            } else if let Some(reader) = &self.country {
+                boundary(reader)?;
+                if let Some(record) = reader
+                    .lookup(ip)
+                    .map_err(|_| "地理查询失败")?
+                    .decode::<geoip2::Country>()
+                    .map_err(|_| "地理数据解码失败")?
+                {
+                    intel.country = record.country.iso_code.map(str::to_owned);
+                }
+            } else {
+                return Err("缺少地理数据库".into());
+            }
+        }
+        Ok(intel)
+    }
+
     pub fn from_directory(directory: impl AsRef<Path>) -> Self {
         let directory = directory.as_ref();
         Self {
