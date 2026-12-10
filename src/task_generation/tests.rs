@@ -11,6 +11,92 @@ fn global() -> AutomaticTargetConfig {
 }
 
 #[test]
+fn cidrs_and_included_asns_are_optional_individually_but_require_one() {
+    let mut p = Policy::default();
+    assert!(p.validate().is_err());
+    p.excluded_asns = vec![64513];
+    p.locations = vec![Location {
+        country: "CN".into(),
+        ..Default::default()
+    }];
+    assert!(
+        p.validate().is_err(),
+        "exclusions or geography alone do not select a source"
+    );
+    p.asns = vec![64512];
+    p.validate().unwrap();
+    p.asns.clear();
+    p.cidrs = vec!["192.0.2.0/24".into()];
+    p.validate().unwrap();
+    p.asns = vec![64512];
+    p.validate().unwrap();
+}
+
+#[test]
+fn asn_only_selection_remains_inside_authorization_and_filters_other_asns() {
+    let mut g = global();
+    g.ipv6_authorized_cidrs.clear();
+    g.authorized_cidrs = vec!["192.0.2.0/25".into()];
+    let p = Policy {
+        asns: vec![64512],
+        ..Default::default()
+    };
+    let locate = |_| {
+        Ok(GenerationIntel {
+            coverage: vec!["192.0.2.0/24".parse().unwrap()],
+            asn: Some(64512),
+            ..Default::default()
+        })
+    };
+    let c = selector::compile_with(&p, &g, json!({}), locate).unwrap();
+    assert_eq!(c.total_addresses, "128");
+    assert_eq!(c.target(&p, 0).unwrap().to_string(), "192.0.2.0/25");
+    let p = Policy {
+        asns: vec![64513],
+        ..p
+    };
+    assert_eq!(
+        selector::compile_with(&p, &g, json!({}), locate)
+            .unwrap()
+            .total_addresses,
+        "0"
+    );
+    assert!(selector::compile_with(&Policy::default(), &g, json!({}), locate).is_err());
+    assert_eq!(
+        selector::compile_with(&p, &AutomaticTargetConfig::default(), json!({}), locate)
+            .unwrap()
+            .total_addresses,
+        "0"
+    );
+}
+
+#[test]
+fn daily_budgets_default_to_unlimited_and_nonzero_caps_still_apply() {
+    let mut p = Policy {
+        cidrs: vec!["192.0.2.0/24".into()],
+        ..Default::default()
+    };
+    assert_eq!((p.daily_task_limit, p.daily_address_limit), (0, 0));
+    p.validate().unwrap();
+    let g = AutomaticTargetConfig::default();
+    assert_eq!(
+        (g.scanner_daily_task_limit, g.scanner_daily_address_limit),
+        (0, 0)
+    );
+    g.validate().unwrap();
+    assert!(!worker::budget_exceeded(2_000_000, 256, 0));
+    assert!(!worker::budget_exceeded(99, 1, 100));
+    assert!(worker::budget_exceeded(100, 1, 100));
+    assert!(!worker::budget_exceeded(256, 256, 512));
+    assert!(worker::budget_exceeded(257, 256, 512));
+    p.daily_task_limit = -1;
+    assert!(p.validate().is_err());
+    p.daily_task_limit = 0;
+    p.daily_address_limit = -1;
+    assert!(p.validate().is_err());
+}
+
+#[test]
 fn selection_combines_asn_locations_and_exclusions_without_unknown_fallback() {
     let mut p = Policy {
         asns: vec![64512, 64513],
@@ -536,6 +622,37 @@ async fn policies_bindings_generation_claims_revision_and_budget_are_isolated() 
             .unwrap()
             .get::<_, i64>(0),
         1
+    );
+    drop(c);
+    let mut unlimited_document = document.clone();
+    unlimited_document.daily_task_limit = 0;
+    unlimited_document.daily_address_limit = 0;
+    service::save(
+        &pool,
+        &user,
+        Some(id),
+        service::PolicyInput {
+            name: "unlimited inventory".into(),
+            document: unlimited_document,
+            expected_revision: 2,
+            apply_to_bindings: true,
+        },
+        &context,
+    )
+    .await
+    .unwrap();
+    worker::tick(&pool, &maxmind, &g, &mut cache).await.unwrap();
+    let c = pool.get().await.unwrap();
+    assert!(
+        c.query_one(
+            "SELECT SUM(generated)::BIGINT FROM task_generation_run WHERE scanner_id=$1",
+            &[&b.to_string()]
+        )
+        .await
+        .unwrap()
+        .get::<_, i64>(0)
+            > 2,
+        "zero budgets must allow generation beyond the previous daily cap"
     );
     c.batch_execute(&format!("DROP SCHEMA {schema} CASCADE"))
         .await

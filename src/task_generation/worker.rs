@@ -16,6 +16,11 @@ use uuid::Uuid;
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 pub(crate) const GENERATION_LOCK: i64 = 0x004e_4d47_454e;
 
+/// A zero daily budget disables that limit, while positive limits remain exact.
+pub(crate) fn budget_exceeded(used: i64, additional: i64, limit: i64) -> bool {
+    limit > 0 && used.saturating_add(additional) > limit
+}
+
 pub(crate) async fn run(
     pool: Pool,
     data: web::Data<super::GenerationData>,
@@ -279,8 +284,12 @@ async fn refill(
                     status = "queue_full";
                     break;
                 }
-                if tasks_today >= policy.daily_task_limit
-                    || platform_tasks >= i64::from(global.scanner_daily_task_limit)
+                if budget_exceeded(tasks_today, 1, policy.daily_task_limit)
+                    || budget_exceeded(
+                        platform_tasks,
+                        1,
+                        i64::from(global.scanner_daily_task_limit),
+                    )
                 {
                     status = "budget_exhausted";
                     break;
@@ -297,8 +306,12 @@ async fn refill(
                     target
                 };
                 let count = i64::try_from(selector::size(target)?)?;
-                if addresses_today + count > policy.daily_address_limit
-                    || platform_addresses + count > i64::from(global.scanner_daily_address_limit)
+                if budget_exceeded(addresses_today, count, policy.daily_address_limit)
+                    || budget_exceeded(
+                        platform_addresses,
+                        count,
+                        i64::from(global.scanner_daily_address_limit),
+                    )
                 {
                     status = "budget_exhausted";
                     continue;

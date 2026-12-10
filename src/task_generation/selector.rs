@@ -96,6 +96,9 @@ pub(crate) fn compile_with(
     versions: serde_json::Value,
     mut locate: impl FnMut(IpAddr) -> Result<GenerationIntel, String>,
 ) -> Result<Catalogue, String> {
+    if policy.cidrs.is_empty() && policy.asns.is_empty() {
+        return Err("目标网段和包含 ASN 至少填写一项".into());
+    }
     let parse = |values: &[String]| {
         values
             .iter()
@@ -110,7 +113,11 @@ pub(crate) fn compile_with(
         .into_iter()
         .chain(parse(&global.ipv6_authorized_cidrs)?)
         .collect::<Vec<_>>();
-    let requested = parse(&policy.cidrs)?;
+    let requested = if policy.cidrs.is_empty() {
+        allowed.clone()
+    } else {
+        parse(&policy.cidrs)?
+    };
     let mut excluded = parse(&global.excluded_cidrs)?;
     excluded.extend(parse(&global.ipv6_excluded_cidrs)?);
     excluded.extend(parse(&policy.excluded_cidrs)?);

@@ -1260,8 +1260,8 @@ pub struct AutomaticTargetConfig {
 impl Default for AutomaticTargetConfig {
     fn default() -> Self {
         Self {
-            scanner_daily_task_limit: 1000,
-            scanner_daily_address_limit: 1_048_576,
+            scanner_daily_task_limit: 0,
+            scanner_daily_address_limit: 0,
             scanner_max_pending_tasks: 1000,
             search_generation: SearchGenerationConfig::default(),
             enabled: false,
@@ -1291,8 +1291,8 @@ impl Default for AutomaticTargetConfig {
 impl AutomaticTargetConfig {
     pub fn validate(&self) -> Result<(), Box<dyn std::error::Error>> {
         self.search_generation.validate()?;
-        if !(1..=100_000).contains(&self.scanner_daily_task_limit)
-            || !(1..=1_073_741_824).contains(&self.scanner_daily_address_limit)
+        if !(0..=100_000).contains(&self.scanner_daily_task_limit)
+            || !(0..=1_073_741_824).contains(&self.scanner_daily_address_limit)
             || !(1..=10_000).contains(&self.scanner_max_pending_tasks)
         {
             return Err("扫描器策略的平台任务/地址预算或队列上限超出范围".into());

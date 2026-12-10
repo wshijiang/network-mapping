@@ -64,8 +64,8 @@ impl Default for Policy {
             pending_low_watermark: 2,
             pending_high_watermark: 5,
             interval_seconds: 30,
-            daily_task_limit: 100,
-            daily_address_limit: 25_600,
+            daily_task_limit: 0,
+            daily_address_limit: 0,
             repeat_after_seconds: 604_800,
             failure_backoff_seconds: 300,
             change_refresh_seconds: 3600,
@@ -76,8 +76,11 @@ impl Default for Policy {
 
 impl Policy {
     pub fn validate(&mut self) -> Result<(), String> {
-        if self.cidrs.is_empty() || self.cidrs.len() > 64 || self.excluded_cidrs.len() > 128 {
-            return Err("目标网段须为 1 至 64 个，排除网段最多 128 个".into());
+        if self.cidrs.is_empty() && self.asns.is_empty() {
+            return Err("目标网段和包含 ASN 至少填写一项".into());
+        }
+        if self.cidrs.len() > 64 || self.excluded_cidrs.len() > 128 {
+            return Err("目标网段最多 64 个，排除网段最多 128 个".into());
         }
         for value in self.cidrs.iter_mut().chain(&mut self.excluded_cidrs) {
             let net = value
@@ -149,8 +152,8 @@ impl Policy {
             || self.pending_low_watermark > self.pending_high_watermark
             || self.pending_high_watermark > 100
             || !(5..=86400).contains(&self.interval_seconds)
-            || !(1..=10000).contains(&self.daily_task_limit)
-            || !(1..=16_777_216).contains(&self.daily_address_limit)
+            || !(0..=10000).contains(&self.daily_task_limit)
+            || !(0..=16_777_216).contains(&self.daily_address_limit)
             || !(30..=315_360_000).contains(&self.repeat_after_seconds)
             || !(30..=86400).contains(&self.failure_backoff_seconds)
             || !(30..=86400).contains(&self.change_refresh_seconds)
