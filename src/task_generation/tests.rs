@@ -71,6 +71,106 @@ fn asn_only_selection_remains_inside_authorization_and_filters_other_asns() {
 }
 
 #[test]
+fn indexed_asn_selection_does_not_traverse_unrelated_record_boundaries() {
+    use ipnet::IpNet;
+    let g = AutomaticTargetConfig {
+        authorized_cidrs: vec!["128.0.0.0/1".into()],
+        ipv6_authorized_cidrs: vec!["2001:db8::/32".into()],
+        ..Default::default()
+    };
+    let p = Policy {
+        asns: vec![64512],
+        excluded_cidrs: vec!["192.0.2.128/25".into()],
+        ..Default::default()
+    };
+    // Unrelated addresses have individual records, exhausting the old traversal.
+    let old = selector::compile_with(&p, &g, json!({}), |ip| {
+        Ok(GenerationIntel {
+            coverage: vec![IpNet::new(ip, if ip.is_ipv4() { 32 } else { 128 }).unwrap()],
+            asn: Some(64513),
+            ..Default::default()
+        })
+    });
+    assert!(old.unwrap_err().contains("200000"));
+    let candidates = ["192.0.2.0/24", "2001:db8::/120", "10.0.0.0/8"].map(|s| s.parse().unwrap());
+    let mut visits = 0;
+    let c =
+        selector::compile_with_candidates(&p, &g, json!({}), Some(&candidates), |_, filters| {
+            visits += 1;
+            assert!(filters.asns.is_empty() && filters.excluded_asns.is_empty());
+            Ok(GenerationIntel::default())
+        })
+        .unwrap();
+    assert_eq!(visits, 3);
+    assert_eq!(c.total_addresses, "384");
+    assert_eq!(
+        c.blocks,
+        ["192.0.2.0/25", "2001:db8::/120"].map(|s| s.parse::<IpNet>().unwrap())
+    );
+
+    let p = Policy {
+        cidrs: vec!["192.0.2.64/26".into()],
+        locations: vec![Location {
+            country: "CN".into(),
+            ..Default::default()
+        }],
+        ..p
+    };
+    for (country, expected) in [(Some("CN"), "64"), (Some("US"), "0"), (None, "0")] {
+        let c = selector::compile_with_candidates(
+            &p,
+            &g,
+            json!({}),
+            Some(&candidates),
+            |_, filters| {
+                assert_eq!(filters.locations, p.locations);
+                Ok(GenerationIntel {
+                    country: country.map(str::to_owned),
+                    ..Default::default()
+                })
+            },
+        )
+        .unwrap();
+        assert_eq!(c.total_addresses, expected);
+    }
+    let empty = selector::compile_with_candidates(&p, &g, json!({}), Some(&[]), |_, _| {
+        panic!("an unknown or excluded ASN must have no candidate addresses")
+    })
+    .unwrap();
+    assert_eq!(empty.task_count, 0);
+}
+
+#[test]
+fn adjacent_authorizations_are_not_merged_into_an_undispatchable_task() {
+    let g = AutomaticTargetConfig {
+        authorized_cidrs: vec!["192.0.2.0/25".into(), "192.0.2.128/25".into()],
+        ..Default::default()
+    };
+    let p = Policy {
+        asns: vec![64512],
+        ..Default::default()
+    };
+    let c = selector::compile_with_candidates(
+        &p,
+        &g,
+        json!({}),
+        Some(&["192.0.2.0/24".parse().unwrap()]),
+        |_, _| Ok(GenerationIntel::default()),
+    )
+    .unwrap();
+    assert_eq!(c.total_addresses, "256");
+    assert_eq!(c.task_count, 2);
+    for index in 0..c.task_count {
+        let target = c.target(&p, index).unwrap();
+        assert!(
+            g.authorized_cidrs
+                .iter()
+                .any(|s| s.parse::<ipnet::IpNet>().unwrap().contains(&target))
+        );
+    }
+}
+
+#[test]
 fn daily_budgets_default_to_unlimited_and_nonzero_caps_still_apply() {
     let mut p = Policy {
         cidrs: vec!["192.0.2.0/24".into()],
@@ -94,6 +194,110 @@ fn daily_budgets_default_to_unlimited_and_nonzero_caps_still_apply() {
     p.daily_task_limit = 0;
     p.daily_address_limit = -1;
     assert!(p.validate().is_err());
+}
+
+#[tokio::test]
+#[ignore = "requires STORAGE_TEST_DATABASE_URL; writes only session-local temporary tables"]
+async fn daily_budgets_use_saved_timezone_with_exact_boundaries_and_dst() {
+    let mut c = performance_tests::calendar_fixture().await;
+    let tx = c.transaction().await.unwrap();
+    tx.batch_execute("SET LOCAL TIME ZONE 'Pacific/Honolulu'")
+        .await
+        .unwrap();
+    for (zone, instant, start, end) in [
+        (
+            "Asia/Shanghai",
+            "2026-12-10T00:00:00Z",
+            "2026-12-09T16:00:00Z",
+            "2026-12-10T16:00:00Z",
+        ),
+        (
+            "America/New_York",
+            "2026-03-08T12:00:00Z",
+            "2026-03-08T05:00:00Z",
+            "2026-03-09T04:00:00Z",
+        ),
+        (
+            "America/New_York",
+            "2026-11-01T12:00:00Z",
+            "2026-11-01T04:00:00Z",
+            "2026-11-02T05:00:00Z",
+        ),
+        (
+            "Asia/Kathmandu",
+            "2026-12-10T12:00:00Z",
+            "2026-12-09T18:15:00Z",
+            "2026-12-10T18:15:00Z",
+        ),
+        (
+            "UTC",
+            "2026-12-10T12:00:00Z",
+            "2026-12-10T00:00:00Z",
+            "2026-12-11T00:00:00Z",
+        ),
+    ] {
+        tx.batch_execute("TRUNCATE task_generation_run")
+            .await
+            .unwrap();
+        tx.execute("INSERT INTO runtime_configuration VALUES('general',$1) ON CONFLICT(namespace) DO UPDATE SET document=$1", &[&json!({"timezone":zone})]).await.unwrap();
+        let start: chrono::DateTime<chrono::Utc> = start.parse().unwrap();
+        let end: chrono::DateTime<chrono::Utc> = end.parse().unwrap();
+        for (scanner, at, generated) in [
+            ("a", start - chrono::Duration::milliseconds(1), 100_i32),
+            ("a", start, 1),
+            ("b", start + chrono::Duration::seconds(1), 3),
+            ("a", end - chrono::Duration::milliseconds(1), 1),
+            ("a", end, 100),
+        ] {
+            tx.execute(
+                "INSERT INTO task_generation_run VALUES($1,$2,$3,$4)",
+                &[&scanner, &generated, &(i64::from(generated) * 256), &at],
+            )
+            .await
+            .unwrap();
+        }
+        assert_eq!(
+            worker::daily_usage(&tx, "a", Some(instant.parse().unwrap()))
+                .await
+                .unwrap(),
+            [2, 512, 5, 1280],
+            "{zone}"
+        );
+        assert_eq!(
+            worker::daily_usage(&tx, "a", Some(start)).await.unwrap(),
+            [2, 512, 5, 1280],
+            "inclusive midnight: {zone}"
+        );
+        assert_eq!(
+            worker::daily_usage(&tx, "a", Some(end)).await.unwrap(),
+            [100, 25600, 100, 25600],
+            "exclusive next midnight: {zone}"
+        );
+        if zone == "Asia/Shanghai" {
+            tx.execute("UPDATE runtime_configuration SET document='{\"timezone\":\"UTC\"}' WHERE namespace='general'",&[]).await.unwrap();
+            assert_eq!(
+                worker::daily_usage(&tx, "a", Some(instant.parse().unwrap()))
+                    .await
+                    .unwrap(),
+                [101, 25856, 101, 25856],
+                "timezone changes must recount existing usage"
+            );
+            tx.execute(
+                "DELETE FROM runtime_configuration WHERE namespace='general'",
+                &[],
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                worker::daily_usage(&tx, "a", Some(instant.parse().unwrap()))
+                    .await
+                    .unwrap(),
+                [2, 512, 5, 1280],
+                "missing settings use application default, not DB session timezone"
+            );
+        }
+    }
+    tx.rollback().await.unwrap();
 }
 
 #[test]

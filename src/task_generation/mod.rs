@@ -5,6 +5,9 @@ mod selector;
 mod service;
 mod worker;
 
+#[cfg(test)]
+mod performance_tests;
+
 pub use data::GenerationData;
 pub use routes::configure;
 pub(crate) use worker::{GENERATION_LOCK, record_result, run};

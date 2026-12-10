@@ -21,6 +21,34 @@ pub(crate) fn budget_exceeded(used: i64, additional: i64, limit: i64) -> bool {
     limit > 0 && used.saturating_add(additional) > limit
 }
 
+/// Use the persisted application timezone, independently of the DB session or
+/// process timezone. The optional instant allows deterministic calendar tests.
+pub(super) async fn daily_usage(
+    tx: &tokio_postgres::Transaction<'_>,
+    scanner: &str,
+    instant: Option<chrono::DateTime<chrono::Utc>>,
+) -> Result<[i64; 4]> {
+    let row = tx
+        .query_one(
+            "WITH settings AS (
+                SELECT COALESCE((SELECT document->>'timezone' FROM runtime_configuration
+                    WHERE namespace='general'),$3::TEXT) AS timezone,
+                    COALESCE($2::TIMESTAMPTZ,NOW()) AS instant
+            ), bounds AS (
+                SELECT date_trunc('day',instant AT TIME ZONE timezone) AT TIME ZONE timezone AS start_at,
+                    (date_trunc('day',instant AT TIME ZONE timezone)+INTERVAL '1 day') AT TIME ZONE timezone AS end_at
+                FROM settings
+            )
+            SELECT COALESCE(SUM(generated) FILTER(WHERE scanner_id=$1),0)::BIGINT,
+                COALESCE(SUM(addresses) FILTER(WHERE scanner_id=$1),0)::BIGINT,
+                COALESCE(SUM(generated),0)::BIGINT,COALESCE(SUM(addresses),0)::BIGINT
+            FROM task_generation_run,bounds WHERE created_at>=start_at AND created_at<end_at",
+            &[&scanner, &instant, &crate::system_time::DEFAULT_TIMEZONE],
+        )
+        .await?;
+    Ok([row.get(0), row.get(1), row.get(2), row.get(3)])
+}
+
 pub(crate) async fn run(
     pool: Pool,
     data: web::Data<super::GenerationData>,
@@ -201,11 +229,12 @@ async fn refill(
         .await?
         .get(0);
     let plan_key = hash(&(&plan, &normalized_ports));
-    let daily=tx.query_one("SELECT COALESCE(SUM(generated) FILTER(WHERE scanner_id=$1),0)::BIGINT,COALESCE(SUM(addresses) FILTER(WHERE scanner_id=$1),0)::BIGINT,COALESCE(SUM(generated),0)::BIGINT,COALESCE(SUM(addresses),0)::BIGINT FROM task_generation_run WHERE created_at>=date_trunc('day',NOW() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC'", &[&scanner]).await?;
-    let mut tasks_today: i64 = daily.get(0);
-    let mut addresses_today: i64 = daily.get(1);
-    let mut platform_tasks: i64 = daily.get(2);
-    let mut platform_addresses: i64 = daily.get(3);
+    let [
+        mut tasks_today,
+        mut addresses_today,
+        mut platform_tasks,
+        mut platform_addresses,
+    ] = daily_usage(&tx, scanner, None).await?;
     let now = crate::clock::get_unix_epoch_ms();
     for family in ["ipv4", "ipv6"] {
         let blocks = catalogue

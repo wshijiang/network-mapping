@@ -1,7 +1,9 @@
+use std::collections::HashMap;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
-use maxminddb::{Reader, geoip2};
+use maxminddb::{Reader, WithinOptions, geoip2};
 use serde::Serialize;
 use tracing::warn;
 
@@ -11,6 +13,14 @@ const CITY_DB: &str = "GeoLite2-City.mmdb";
 const COUNTRY_DB: &str = "GeoLite2-Country.mmdb";
 const ASN_DB: &str = "GeoLite2-ASN.mmdb";
 const REFRESH_BATCH_SIZE: i64 = 500;
+
+fn generation_requires_city(policy: &crate::task_generation::Policy) -> bool {
+    policy
+        .locations
+        .iter()
+        .chain(&policy.excluded_locations)
+        .any(|l| l.region.is_some() || l.city_id.is_some())
+}
 
 #[derive(Clone, Debug, Serialize, Default)]
 pub struct IpIntel {
@@ -31,6 +41,8 @@ pub struct MaxMindState {
     city: Option<Reader<Vec<u8>>>,
     country: Option<Reader<Vec<u8>>>,
     asn: Option<Reader<Vec<u8>>>,
+    // Shared by previews and workers for this immutable database snapshot.
+    generation_asns: OnceLock<Result<HashMap<u32, Vec<ipnet::IpNet>>, String>>,
 }
 
 /// Exact database-record boundaries used by generation, unlike display enrichment.
@@ -51,6 +63,50 @@ pub struct RefreshIpIntelReport {
 }
 
 impl MaxMindState {
+    pub(crate) fn generation_asn_networks(
+        &self,
+        included: &[u32],
+        excluded: &[u32],
+    ) -> Result<Vec<ipnet::IpNet>, String> {
+        let index = self.generation_asns.get_or_init(|| {
+            let reader = self.asn.as_ref().ok_or("缺少 ASN 数据库")?;
+            let records = reader
+                .networks(WithinOptions::default().skip_empty_values())
+                .map_err(|_| "ASN 数据库遍历失败")?;
+            let mut index = HashMap::<u32, Vec<ipnet::IpNet>>::new();
+            for record in records {
+                let record = record.map_err(|_| "ASN 数据库遍历失败")?;
+                let Some(asn) = record
+                    .decode::<geoip2::Asn>()
+                    .map_err(|_| "ASN 数据解码失败")?
+                    .and_then(|a| a.autonomous_system_number)
+                else {
+                    continue;
+                };
+                let net = record
+                    .network()
+                    .map_err(|_| "ASN 数据库网段无效")?
+                    .to_string()
+                    .parse()
+                    .map_err(|_| "ASN 数据库网段无效")?;
+                index.entry(asn).or_default().push(net);
+            }
+            for networks in index.values_mut() {
+                *networks = ipnet::IpNet::aggregate(networks);
+            }
+            Ok(index)
+        });
+        let index = index.as_ref().map_err(Clone::clone)?;
+        let networks = included
+            .iter()
+            .filter(|asn| !excluded.contains(asn))
+            .filter_map(|asn| index.get(asn))
+            .flatten()
+            .copied()
+            .collect();
+        Ok(ipnet::IpNet::aggregate(&networks))
+    }
+
     pub(crate) fn generation_database_presence(&self) -> [bool; 3] {
         [
             self.city.is_some(),
@@ -64,9 +120,7 @@ impl MaxMindState {
     ) -> Result<serde_json::Value, String> {
         let needs_asn = !policy.asns.is_empty() || !policy.excluded_asns.is_empty();
         let locations = policy.locations.iter().chain(&policy.excluded_locations);
-        let needs_city = locations
-            .clone()
-            .any(|l| l.region.is_some() || l.city_id.is_some());
+        let needs_city = generation_requires_city(policy);
         let needs_geo = locations.count() > 0;
         let mut versions = serde_json::Map::new();
         for (needed, kind, reader) in [
@@ -77,7 +131,7 @@ impl MaxMindState {
                 if needs_city {
                     self.city.as_ref()
                 } else {
-                    self.city.as_ref().or(self.country.as_ref())
+                    self.country.as_ref().or(self.city.as_ref())
                 },
             ),
         ] {
@@ -127,7 +181,23 @@ impl MaxMindState {
                 .and_then(|a| a.autonomous_system_number);
         }
         if !policy.locations.is_empty() || !policy.excluded_locations.is_empty() {
-            if let Some(reader) = &self.city {
+            // Country-only filters must not inherit every unrelated city
+            // boundary. Use City only for finer filters or as a fallback.
+            if let Some(reader) = self
+                .country
+                .as_ref()
+                .filter(|_| !generation_requires_city(policy))
+            {
+                boundary(reader)?;
+                if let Some(record) = reader
+                    .lookup(ip)
+                    .map_err(|_| "地理查询失败")?
+                    .decode::<geoip2::Country>()
+                    .map_err(|_| "地理数据解码失败")?
+                {
+                    intel.country = record.country.iso_code.map(str::to_owned);
+                }
+            } else if let Some(reader) = &self.city {
                 boundary(reader)?;
                 if let Some(record) = reader
                     .lookup(ip)
@@ -143,16 +213,6 @@ impl MaxMindState {
                         .map(str::to_owned);
                     intel.city_id = record.city.geoname_id;
                 }
-            } else if let Some(reader) = &self.country {
-                boundary(reader)?;
-                if let Some(record) = reader
-                    .lookup(ip)
-                    .map_err(|_| "地理查询失败")?
-                    .decode::<geoip2::Country>()
-                    .map_err(|_| "地理数据解码失败")?
-                {
-                    intel.country = record.country.iso_code.map(str::to_owned);
-                }
             } else {
                 return Err("缺少地理数据库".into());
             }
@@ -166,6 +226,7 @@ impl MaxMindState {
             city: open_database(directory.join(CITY_DB)),
             country: open_database(directory.join(COUNTRY_DB)),
             asn: open_database(directory.join(ASN_DB)),
+            generation_asns: OnceLock::new(),
         }
     }
 
