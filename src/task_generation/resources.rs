@@ -72,6 +72,7 @@ impl CatalogueCache {
     fn weight(key: &str, c: &Catalogue) -> usize {
         key.len()
             + c.blocks.capacity() * std::mem::size_of::<ipnet::IpNet>()
+            + c.index_bytes()
             + c.total_tasks.capacity()
             + c.total_addresses.capacity()
             + c.snapshot.capacity()
@@ -165,14 +166,7 @@ mod tests {
     use super::*;
     use serde_json::json;
     fn catalogue() -> Arc<Catalogue> {
-        Arc::new(Catalogue {
-            blocks: vec![],
-            total_tasks: "0".into(),
-            total_addresses: "0".into(),
-            snapshot: "test".into(),
-            data_versions: json!({}),
-            task_count: 0,
-        })
+        Arc::new(Catalogue::build(vec![], &Policy::default(), json!({})).unwrap())
     }
     #[test]
     fn lru_evicts_one_cold_entry_and_respects_memory_limit() {

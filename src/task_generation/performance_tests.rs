@@ -178,11 +178,69 @@ fn mmdb_index_preview_and_cursor_performance() {
                     .unwrap(),
             );
         }
+        let indexed_time = start.elapsed();
+        let start = Instant::now();
+        for i in 0..10_000_u128 {
+            std::hint::black_box(
+                selector::linear_target_reference(
+                    &catalogue,
+                    &p,
+                    i * catalogue.task_count / 10_000,
+                )
+                .unwrap(),
+            );
+        }
+        let linear_time = start.elapsed();
+        for i in 0..128_u128 {
+            let index = i * catalogue.task_count / 128;
+            assert_eq!(
+                catalogue.target(&p, index).unwrap(),
+                selector::linear_target_reference(&catalogue, &p, index).unwrap()
+            );
+        }
         println!(
             "generation_benchmark {}",
-            serde_json::json!({"phase":"asn_preview_warm", "asn":asn, "country":country, "timing":timing(&mut samples), "blocks":catalogue.blocks.len(), "tasks":catalogue.total_tasks, "addresses":catalogue.total_addresses, "cursor_10000_ms":start.elapsed().as_secs_f64()*1000.0})
+            serde_json::json!({"phase":"asn_preview_warm", "asn":asn, "country":country, "timing":timing(&mut samples), "blocks":catalogue.blocks.len(), "tasks":catalogue.total_tasks, "addresses":catalogue.total_addresses, "cursor_10000_ms":indexed_time.as_secs_f64()*1000.0,"linear_cursor_10000_ms":linear_time.as_secs_f64()*1000.0,"cursor_speedup":linear_time.as_secs_f64()/indexed_time.as_secs_f64(),"rank_index_bytes":catalogue.index_bytes()})
         );
     }
+}
+
+#[test]
+#[ignore = "algorithm comparison; run with Release and a single test thread"]
+fn scope_intersection_algorithm_performance() {
+    use ipnet::IpNet;
+    let base = u32::from(std::net::Ipv4Addr::new(198, 18, 0, 0));
+    let allowed = (0..512)
+        .map(|i| IpNet::new(std::net::Ipv4Addr::from(base + i * 256).into(), 24).unwrap())
+        .collect::<Vec<_>>();
+    let candidates = (0..16384)
+        .map(|i| IpNet::new(std::net::Ipv4Addr::from(base + i * 8).into(), 32).unwrap())
+        .collect::<Vec<_>>();
+    let mut sweep = vec![];
+    let mut cartesian = vec![];
+    for _ in 0..20 {
+        let left = std::hint::black_box(&allowed);
+        let right = std::hint::black_box(&candidates);
+        let start = Instant::now();
+        let fast = selector::intersect_sorted(left, right);
+        sweep.push(start.elapsed());
+        let start = Instant::now();
+        let old = left
+            .iter()
+            .flat_map(|a| {
+                right
+                    .iter()
+                    .filter_map(move |b| selector::intersect(*a, *b))
+            })
+            .collect::<Vec<_>>();
+        cartesian.push(start.elapsed());
+        assert_eq!(fast, old);
+        assert_eq!(fast.len(), 16384);
+    }
+    println!(
+        "generation_benchmark {}",
+        serde_json::json!({"phase":"scope_intersection_algorithms","authorized_blocks":512,"candidate_blocks":16384,"sweep":timing(&mut sweep),"cartesian":timing(&mut cartesian)})
+    );
 }
 
 pub(super) async fn calendar_fixture() -> deadpool_postgres::Object {

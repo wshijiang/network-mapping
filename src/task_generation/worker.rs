@@ -267,38 +267,7 @@ async fn refill(
     };
     let now = crate::clock::get_unix_epoch_ms();
     for family in ["ipv4", "ipv6"] {
-        let blocks = catalogue
-            .blocks
-            .iter()
-            .filter(|n| n.addr().is_ipv4() == (family == "ipv4"))
-            .copied()
-            .collect::<Vec<_>>();
-        let mut family_catalogue = Catalogue {
-            blocks,
-            task_count: 0,
-            total_tasks: catalogue.total_tasks.clone(),
-            total_addresses: catalogue.total_addresses.clone(),
-            snapshot: catalogue.snapshot.clone(),
-            data_versions: catalogue.data_versions.clone(),
-        };
-        family_catalogue.task_count =
-            family_catalogue
-                .blocks
-                .iter()
-                .try_fold(0_u128, |total, n| {
-                    let prefix = if family == "ipv4" {
-                        policy.ipv4_task_prefix
-                    } else {
-                        policy.ipv6_task_prefix
-                    };
-                    total
-                        .checked_add(
-                            1_u128
-                                .checked_shl(u32::from(prefix.saturating_sub(n.prefix_len())))
-                                .ok_or("目标空间溢出")?,
-                        )
-                        .ok_or("目标空间溢出")
-                })?;
+        let family_catalogue = catalogue.family(family == "ipv4");
         tx.execute("INSERT INTO task_generation_state(scanner_id,address_family) VALUES($1,$2) ON CONFLICT DO NOTHING", &[&scanner,&family]).await?;
         let state=tx.query_one("SELECT snapshot,cursor::TEXT,coverage_round,status FROM task_generation_state WHERE scanner_id=$1 AND address_family=$2 FOR UPDATE", &[&scanner,&family]).await?;
         let same = state.get::<_, Option<String>>(0).as_deref() == Some(&catalogue.snapshot);
@@ -338,7 +307,7 @@ async fn refill(
             let mut due = if policy.strategy == "smart_refresh" {
                 tx.query("SELECT h.target::TEXT FROM task_generation_history h WHERE h.owner_id=$1 AND h.plan_key=$2 AND h.next_attempt_at<=$3 AND (h.last_success_at IS NULL OR LEAST(h.next_refresh_at,h.last_success_at+$4)<=$3) AND EXISTS(SELECT 1 FROM unnest($5::TEXT[]) a(net) WHERE h.target <<= a.net::INET) ORDER BY h.next_refresh_at,h.next_attempt_at,h.target LIMIT 256", &[&owner,&plan_key,&now,&(policy.repeat_after_seconds*1000),&ranges]).await?.into_iter().filter_map(|r| r.get::<_,String>(0).parse::<ipnet::IpNet>().ok()).filter(|net| {
                     let prefix=if net.addr().is_ipv4(){policy.ipv4_task_prefix}else{policy.ipv6_task_prefix};
-                    net.prefix_len()>=prefix && family_catalogue.blocks.iter().any(|b|b.contains(net))
+                    net.prefix_len()>=prefix && family_catalogue.contains(*net)
                 }).collect::<std::collections::VecDeque<_>>()
             } else {
                 std::collections::VecDeque::new()
