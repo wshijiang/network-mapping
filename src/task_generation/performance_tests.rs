@@ -602,3 +602,54 @@ async fn governed_previews_and_cached_catalogues_cpu_performance() {
         serde_json::json!({"phase":"catalogue_cache_hits","lookups":2000,"rebuilds":0,"cpu":cpu.report(),"entries":cache.len()})
     );
 }
+
+#[tokio::test]
+#[ignore = "preview service latency check; requires GENERATION_MMDB_DIRECTORY"]
+async fn preview_service_returns_before_its_own_cooldown() {
+    use super::{resources, service};
+    use actix_web::web;
+    let data = web::Data::new(MaxMindState::from_directory(
+        std::env::var("GENERATION_MMDB_DIRECTORY").unwrap(),
+    ));
+    let global = AutomaticTargetConfig {
+        authorized_cidrs: vec!["0.0.0.0/0".into()],
+        ipv6_authorized_cidrs: vec!["::/0".into()],
+        ..Default::default()
+    };
+    let policy = Policy {
+        asns: vec![15169],
+        locations: vec![super::Location {
+            country: "US".into(),
+            ..Default::default()
+        }],
+        max_data_age_days: 3650,
+        ..Default::default()
+    };
+    let start = Instant::now();
+    let cold = service::preview(policy.clone(), global.clone(), data.clone())
+        .await
+        .unwrap();
+    let cold_response = start.elapsed();
+    let start = Instant::now();
+    resources::wait_for_compiler_idle().await;
+    let cold_idle = start.elapsed();
+    let start = Instant::now();
+    let warm = service::preview(policy, global, data).await.unwrap();
+    let warm_response = start.elapsed();
+    let start = Instant::now();
+    resources::wait_for_compiler_idle().await;
+    let warm_idle = start.elapsed();
+    assert_eq!(cold, warm);
+    assert!(
+        warm["total_tasks"]
+            .as_str()
+            .unwrap()
+            .parse::<u128>()
+            .unwrap()
+            > 0
+    );
+    println!(
+        "generation_benchmark {}",
+        serde_json::json!({"phase":"preview_service_response","cold_response_ms":cold_response.as_secs_f64()*1000.0,"cold_cooldown_after_response_ms":cold_idle.as_secs_f64()*1000.0,"warm_response_ms":warm_response.as_secs_f64()*1000.0,"warm_cooldown_after_response_ms":warm_idle.as_secs_f64()*1000.0,"includes":"policy validation, compilation admission, MMDB, result formatting; excludes auth middleware and network"})
+    );
+}

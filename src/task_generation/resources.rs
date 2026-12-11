@@ -123,28 +123,64 @@ async fn bounded<T: Send + 'static>(
     gate: Arc<Semaphore>,
     job: impl FnOnce() -> T + Send + 'static,
 ) -> Result<T, String> {
+    bounded_with_cooldown(gate, job, tokio::time::sleep).await
+}
+
+async fn bounded_with_cooldown<T, F, Fut>(
+    gate: Arc<Semaphore>,
+    job: impl FnOnce() -> T + Send + 'static,
+    cooldown: F,
+) -> Result<T, String>
+where
+    T: Send + 'static,
+    F: FnOnce(std::time::Duration) -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = ()> + Send + 'static,
+{
+    let waiting_started = Instant::now();
     let permit = gate
         .acquire_owned()
         .await
         .map_err(|_| "目标范围编译服务不可用")?;
+    let queue_time = waiting_started.elapsed();
+    let (reply, response) = tokio::sync::oneshot::channel();
     // Detaching this coordinator on request cancellation preserves both the
     // blocking job's permit and its idle interval. Work stays off async threads.
     tokio::spawn(async move {
-        let (result, permit, elapsed) = tokio::task::spawn_blocking(move || {
+        let dispatched = Instant::now();
+        let completed = tokio::task::spawn_blocking(move || {
             let start = Instant::now();
             let result = job();
-            (result, permit, start.elapsed())
+            (
+                result,
+                permit,
+                start.elapsed(),
+                start.duration_since(dispatched),
+            )
         })
-        .await
-        .map_err(|_| "目标范围编译失败".to_owned())?;
+        .await;
+        let (result, permit, elapsed, blocking_queue) = match completed {
+            Ok(completed) => completed,
+            Err(_) => {
+                let _ = reply.send(Err("目标范围编译失败".to_owned()));
+                return;
+            }
+        };
+        tracing::debug!(
+            event = "GenerationCompileCompleted",
+            queue_ms = queue_time.as_secs_f64() * 1000.0,
+            blocking_queue_ms = blocking_queue.as_secs_f64() * 1000.0,
+            work_ms = elapsed.as_secs_f64() * 1000.0,
+            cooldown_ms = elapsed.as_secs_f64() * 1000.0
+        );
+        // Reply immediately; CPU pacing must delay admission of the next job,
+        // not delivery of an already computed catalogue to the current caller.
+        let _ = reply.send(Ok(result));
         // Equal work/idle wall time bounds sustained compilation duty to <=50%
         // of one core. This is application pacing, not an OS CPU quota.
-        tokio::time::sleep(elapsed).await;
+        cooldown(elapsed).await;
         drop(permit);
-        Ok(result)
-    })
-    .await
-    .map_err(|_| "目标范围编译失败".to_owned())?
+    });
+    response.await.map_err(|_| "目标范围编译失败".to_owned())?
 }
 
 pub(super) async fn compile(
@@ -159,6 +195,13 @@ pub(super) async fn compile(
         move || super::selector::compile(&policy, &global, &maxmind),
     )
     .await?
+}
+
+#[cfg(test)]
+pub(super) async fn wait_for_compiler_idle() {
+    if let Some(gate) = COMPILE_GATE.get() {
+        drop(gate.acquire().await.unwrap());
+    }
 }
 
 #[cfg(test)]
@@ -220,19 +263,67 @@ mod tests {
         assert_ne!(key, cache_key(&next, &g, &v));
     }
     #[tokio::test]
+    async fn completed_result_returns_before_cooldown_but_next_work_remains_blocked() {
+        use std::time::Duration;
+        let gate = Arc::new(Semaphore::new(1));
+        let (finish_cooldown, cooling) = tokio::sync::oneshot::channel();
+        let result = tokio::time::timeout(
+            Duration::from_secs(3),
+            bounded_with_cooldown(
+                gate.clone(),
+                || 42,
+                move |_| async move {
+                    let _ = cooling.await;
+                },
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(result, 42);
+        assert_eq!(gate.available_permits(), 0);
+        let (began, mut waiting) = tokio::sync::oneshot::channel();
+        let other = gate.clone();
+        let next = tokio::spawn(async move {
+            bounded(other, move || {
+                let _ = began.send(());
+                84
+            })
+            .await
+        });
+        tokio::task::yield_now().await;
+        assert!(matches!(
+            waiting.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        ));
+        finish_cooldown.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(3), waiting)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(next.await.unwrap().unwrap(), 84);
+    }
+
+    #[tokio::test]
     async fn cancellation_keeps_the_compile_permit_through_work_and_idle() {
         let gate = Arc::new(Semaphore::new(1));
         let other = gate.clone();
         let (started, ready) = tokio::sync::oneshot::channel();
         let (finish, waiting) = std::sync::mpsc::channel();
         let (done, completed) = tokio::sync::oneshot::channel();
+        let (finish_cooldown, cooling) = tokio::sync::oneshot::channel();
         let request = tokio::spawn(async move {
-            bounded(other, move || {
-                started.send(()).unwrap();
-                waiting.recv().unwrap();
-                std::thread::sleep(std::time::Duration::from_millis(30));
-                done.send(()).unwrap();
-            })
+            bounded_with_cooldown(
+                other,
+                move || {
+                    started.send(()).unwrap();
+                    waiting.recv().unwrap();
+                },
+                move |_| async move {
+                    let _ = done.send(());
+                    let _ = cooling.await;
+                },
+            )
             .await
         });
         ready.await.unwrap();
@@ -245,6 +336,7 @@ mod tests {
             0,
             "idle time survives caller cancellation"
         );
+        finish_cooldown.send(()).unwrap();
         let permit = tokio::time::timeout(std::time::Duration::from_secs(3), gate.acquire())
             .await
             .unwrap()
