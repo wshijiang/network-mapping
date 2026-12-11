@@ -537,7 +537,6 @@ async fn scanner_refill_performance() {
 async fn governed_previews_and_cached_catalogues_cpu_performance() {
     use super::resources;
     use actix_web::web;
-    use std::sync::Arc;
     let maxmind = web::Data::new(MaxMindState::from_directory(
         std::env::var("GENERATION_MMDB_DIRECTORY").unwrap(),
     ));
@@ -567,6 +566,7 @@ async fn governed_previews_and_cached_catalogues_cpu_performance() {
     for task in tasks {
         assert!(task.await.unwrap().task_count > 0);
     }
+    resources::wait_for_compiler_idle().await;
     let report = cpu.report();
     assert!(
         report["one_core_percent"].as_f64().is_none_or(|v| v < 65.0),
@@ -579,11 +579,9 @@ async fn governed_previews_and_cached_catalogues_cpu_performance() {
 
     let versions = maxmind.generation_versions(&policy).unwrap();
     let key = resources::cache_key(&policy, &global, &versions);
-    let catalogue = Arc::new(
-        resources::compile(policy.clone(), global.clone(), maxmind)
-            .await
-            .unwrap(),
-    );
+    let catalogue = resources::compile(policy.clone(), global.clone(), maxmind)
+        .await
+        .unwrap();
     let mut cache = resources::CatalogueCache::default();
     cache.insert(key, catalogue);
     let cpu = CpuMark::process();

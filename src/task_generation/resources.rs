@@ -40,7 +40,7 @@ struct Entry {
     used: u64,
     bytes: usize,
 }
-pub(super) struct CatalogueCache {
+pub(crate) struct CatalogueCache {
     entries: HashMap<String, Entry>,
     clock: u64,
     bytes: usize,
@@ -187,12 +187,41 @@ pub(super) async fn compile(
     policy: Policy,
     global: AutomaticTargetConfig,
     maxmind: web::Data<MaxMindState>,
-) -> Result<Catalogue, String> {
+) -> Result<Arc<Catalogue>, String> {
+    // Validate freshness on every request, including cache hits. The cache is
+    // owned by the immutable MMDB snapshot and expires when it is replaced.
+    let versions = maxmind.generation_versions(&policy)?;
+    let key = cache_key(&policy, &global, &versions);
+    if let Some(catalogue) = maxmind
+        .generation_catalogues
+        .lock()
+        .map_err(|_| "目标目录缓存不可用")?
+        .get(&key)
+    {
+        return Ok(catalogue);
+    }
     bounded(
         COMPILE_GATE
             .get_or_init(|| Arc::new(Semaphore::new(1)))
             .clone(),
-        move || super::selector::compile(&policy, &global, &maxmind),
+        move || {
+            // A preceding queued request may have already compiled this key.
+            if let Some(catalogue) = maxmind
+                .generation_catalogues
+                .lock()
+                .map_err(|_| "目标目录缓存不可用")?
+                .get(&key)
+            {
+                return Ok(catalogue);
+            }
+            let catalogue = Arc::new(super::selector::compile(&policy, &global, &maxmind)?);
+            maxmind
+                .generation_catalogues
+                .lock()
+                .map_err(|_| "目标目录缓存不可用")?
+                .insert(key, catalogue.clone());
+            Ok(catalogue)
+        },
     )
     .await?
 }
@@ -262,6 +291,38 @@ mod tests {
         next.ipv4_task_prefix = 32;
         assert_ne!(key, cache_key(&next, &g, &v));
     }
+    #[tokio::test]
+    async fn cache_hits_bypass_compile_queue_and_authorization_changes_invalidate() {
+        let data = web::Data::new(MaxMindState::from_directory("/tmp/nm-missing-mmdb"));
+        let policy = Policy {
+            cidrs: vec!["192.0.2.0/24".into()],
+            ..Default::default()
+        };
+        let global = AutomaticTargetConfig {
+            authorized_cidrs: vec!["192.0.2.0/24".into()],
+            ..Default::default()
+        };
+        let first = compile(policy.clone(), global.clone(), data.clone())
+            .await
+            .unwrap();
+        wait_for_compiler_idle().await;
+        let permit = COMPILE_GATE.get().unwrap().acquire().await.unwrap();
+        let hit = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            compile(policy.clone(), global.clone(), data.clone()),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(Arc::ptr_eq(&first, &hit));
+        drop(permit);
+        let mut revoked = global;
+        revoked.authorized_cidrs.clear();
+        let empty = compile(policy, revoked, data).await.unwrap();
+        assert_eq!(empty.task_count, 0);
+        assert!(!Arc::ptr_eq(&first, &empty));
+    }
+
     #[tokio::test]
     async fn completed_result_returns_before_cooldown_but_next_work_remains_blocked() {
         use std::time::Duration;

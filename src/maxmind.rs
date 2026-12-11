@@ -42,6 +42,8 @@ pub struct MaxMindState {
     country: Option<Reader<Vec<u8>>>,
     asn: Option<Reader<Vec<u8>>>,
     // Shared by previews and workers for this immutable database snapshot.
+    pub(crate) generation_catalogues:
+        std::sync::Mutex<crate::task_generation::resources::CatalogueCache>,
     generation_asns: OnceLock<Result<HashMap<u32, Vec<ipnet::IpNet>>, String>>,
 }
 
@@ -226,6 +228,7 @@ impl MaxMindState {
             city: open_database(directory.join(CITY_DB)),
             country: open_database(directory.join(COUNTRY_DB)),
             asn: open_database(directory.join(ASN_DB)),
+            generation_catalogues: std::sync::Mutex::new(Default::default()),
             generation_asns: OnceLock::new(),
         }
     }

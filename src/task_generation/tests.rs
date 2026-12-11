@@ -430,7 +430,7 @@ fn validation_rejects_invalid_conditions_and_unbounded_tasks() {
     p.ipv6_task_prefix = 64;
     assert!(p.validate().is_err());
     p.ipv6_task_prefix = 120;
-    p.scan_profile = "vulnerability_scan".into();
+    p.scan_profile = "dns_records".into();
     assert!(p.validate().is_err());
     p.scan_profile = "port_only".into();
     p.locations = vec![Location {
@@ -872,4 +872,39 @@ async fn policies_bindings_generation_claims_revision_and_budget_are_isolated() 
     c.batch_execute(&format!("DROP SCHEMA {schema} CASCADE"))
         .await
         .unwrap();
+}
+
+#[test]
+fn policies_support_manual_ip_profiles_and_reject_domain_and_retired_profiles() {
+    for profile in [
+        "port_only",
+        "service_inventory",
+        "vulnerability_scan",
+        "udp_inventory",
+    ] {
+        let mut policy = Policy {
+            cidrs: vec!["192.0.2.0/24".into()],
+            scan_profile: profile.into(),
+            ..Default::default()
+        };
+        policy.validate().unwrap();
+        assert_eq!(
+            policy.plan().unwrap(),
+            crate::scan_control::creation::build_service_scan_plan(profile, &[]).unwrap()
+        );
+    }
+    for profile in ["dns_records", "legacy", "udp_passive", "unknown"] {
+        let mut policy = Policy {
+            cidrs: vec!["192.0.2.0/24".into()],
+            scan_profile: profile.into(),
+            ..Default::default()
+        };
+        assert!(policy.validate().is_err());
+    }
+    let mut policy = Policy {
+        cidrs: vec!["224.0.0.0/24".into()],
+        scan_profile: "udp_inventory".into(),
+        ..Default::default()
+    };
+    assert!(policy.validate().is_err());
 }

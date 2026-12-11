@@ -11,10 +11,7 @@ use crate::{
 use actix_web::web;
 use deadpool_postgres::Pool;
 use serde_json::{Value, json};
-use std::{
-    sync::Arc,
-    time::{Duration, Instant},
-};
+use std::time::{Duration, Instant};
 use uuid::Uuid;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
@@ -138,7 +135,6 @@ pub(crate) async fn tick(
                     let maxmind = maxmind.clone();
                     match resources::compile(policy, global, maxmind).await {
                         Ok(catalogue) => {
-                            let catalogue = Arc::new(catalogue);
                             cache.insert(key, catalogue.clone());
                             Ok(catalogue)
                         }
@@ -281,7 +277,7 @@ async fn refill(
             round += 1;
         }
         let pending:i64=tx.query_one("SELECT COUNT(*) FROM scan_task t JOIN scan_task_execution e ON e.task_id=t.id WHERE t.generation_binding_id=$1 AND t.address_family=$2 AND e.execution_status='pending'", &[&scanner,&family]).await?.get(0);
-        let ready=tx.query_opt(&format!("SELECT 1 FROM scanner_info s WHERE scanner_id=$1 AND s.is_enable AND s.deleted_at IS NULL AND s.accepting_tasks AND s.runtime_state<>'stopping' AND s.last_seen_at>=NOW()-({})*INTERVAL '1 second' AND (s.dispatch_scope='shared' OR (s.dispatch_scope='dedicated' AND s.dispatch_owner_id=$4)) AND (($2='ipv4' AND s.supports_ipv4 AND s.ipv4_ready) OR ($2='ipv6' AND s.supports_ipv6 AND s.ipv6_ready)) AND s.scan_capabilities->'profiles' ? $5 {}",crate::scanner_health::seconds_sql(),crate::scanner_config::required_stage_engine_gate("s","$3::jsonb")), &[&scanner,&family,&plan,&owner,&policy.scan_profile]).await?.is_some();
+        let ready=tx.query_opt(&format!("SELECT 1 FROM scanner_info s WHERE scanner_id=$1 AND s.is_enable AND s.deleted_at IS NULL AND s.accepting_tasks AND s.runtime_state<>'stopping' AND s.last_seen_at>=NOW()-({})*INTERVAL '1 second' AND (s.dispatch_scope='shared' OR (s.dispatch_scope='dedicated' AND s.dispatch_owner_id=$4)) AND (($2='ipv4' AND s.supports_ipv4 AND s.ipv4_ready) OR ($2='ipv6' AND s.supports_ipv6 AND s.ipv6_ready)) AND s.scan_capabilities->'profiles' ? $5 AND COALESCE(s.scan_capabilities->'service_protocols','[]'::jsonb) @> COALESCE($3::jsonb->'required_services','[]'::jsonb) AND COALESCE((s.scan_capabilities->>'max_service_probes')::INT,0) >= jsonb_array_length(COALESCE($3::jsonb->'required_services','[]'::jsonb)) {}",crate::scanner_health::seconds_sql(),crate::scanner_config::required_stage_engine_gate("s","$3::jsonb")), &[&scanner,&family,&plan,&owner,&policy.scan_profile]).await?.is_some();
         let mut status = if family_catalogue.task_count == 0 {
             "no_matching_targets"
         } else if !ready {
@@ -351,6 +347,16 @@ async fn refill(
                     continue;
                 }
                 let target = target.to_string();
+                if crate::scan_control::creation::validate_udp_targets(
+                    &policy.scan_profile,
+                    std::slice::from_ref(&target),
+                    &policy.ports,
+                )
+                .is_err()
+                {
+                    skipped += 1;
+                    continue;
+                }
                 let active:bool=tx.query_one("SELECT EXISTS(SELECT 1 FROM scan_task t WHERE t.task_source='automatic' AND t.task_status IN ('pending','running') AND t.scan_profile=$2 AND scan_port_set(t.task_port)=scan_port_set($3) AND EXISTS(SELECT 1 FROM unnest(t.task_target) a(net) WHERE a.net && $1::TEXT::INET))", &[&target,&policy.scan_profile,&policy.ports]).await?.get(0);
                 if active {
                     skipped += 1;

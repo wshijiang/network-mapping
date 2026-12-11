@@ -1,6 +1,6 @@
 //! Scanner-bound inventory generation. Policies never expand platform-authorized ranges.
 mod data;
-mod resources;
+pub(crate) mod resources;
 mod routes;
 mod selector;
 mod service;
@@ -138,9 +138,9 @@ impl Policy {
             "sequential_subnet" | "smart_refresh"
         ) || !matches!(
             self.scan_profile.as_str(),
-            "port_only" | "service_inventory"
+            "port_only" | "service_inventory" | "vulnerability_scan" | "udp_inventory"
         ) {
-            return Err("请选择顺序覆盖或智能刷新，以及有效的资产盘点扫描配置".into());
+            return Err("请选择顺序覆盖或智能刷新，以及有效的 IP 扫描配置".into());
         }
         if !crate::scan_control::target::check_port(&self.ports) {
             return Err("端口表达式无效".into());
@@ -165,11 +165,21 @@ impl Policy {
         {
             return Err("队列水位、生成间隔、每日预算、刷新周期或数据有效期超出范围".into());
         }
+        self.plan()?;
+        if !self.cidrs.is_empty() {
+            crate::scan_control::creation::validate_udp_targets(
+                &self.scan_profile,
+                &self.cidrs,
+                &self.ports,
+            )
+            .map_err(str::to_owned)?;
+        }
         Ok(())
     }
 
     pub fn plan(&self) -> Result<Value, String> {
-        crate::scan_control::creation::build_scan_plan(&self.scan_profile).map_err(str::to_owned)
+        crate::scan_control::creation::build_service_scan_plan(&self.scan_profile, &[])
+            .map_err(str::to_owned)
     }
 }
 
