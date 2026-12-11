@@ -566,6 +566,7 @@ async fn governed_previews_and_cached_catalogues_cpu_performance() {
     for task in tasks {
         assert!(task.await.unwrap().task_count > 0);
     }
+    let responses_ms = cpu.start.elapsed().as_secs_f64() * 1000.0;
     resources::wait_for_compiler_idle().await;
     let report = cpu.report();
     assert!(
@@ -574,7 +575,7 @@ async fn governed_previews_and_cached_catalogues_cpu_performance() {
     );
     println!(
         "generation_benchmark {}",
-        serde_json::json!({"phase":"governed_concurrent_previews","requests":8,"cpu":report})
+        serde_json::json!({"phase":"governed_concurrent_previews","requests":8,"responses_ms":responses_ms,"cpu":report})
     );
 
     let versions = maxmind.generation_versions(&policy).unwrap();
@@ -649,5 +650,66 @@ async fn preview_service_returns_before_its_own_cooldown() {
     println!(
         "generation_benchmark {}",
         serde_json::json!({"phase":"preview_service_response","cold_response_ms":cold_response.as_secs_f64()*1000.0,"cold_cooldown_after_response_ms":cold_idle.as_secs_f64()*1000.0,"warm_response_ms":warm_response.as_secs_f64()*1000.0,"warm_cooldown_after_response_ms":warm_idle.as_secs_f64()*1000.0,"includes":"policy validation, compilation admission, MMDB, result formatting; excludes auth middleware and network"})
+    );
+}
+
+#[test]
+#[ignore = "full ASN index equivalence and performance; requires GENERATION_MMDB_DIRECTORY"]
+fn asn_index_matches_original_for_every_asn() {
+    use maxminddb::{Reader, WithinOptions, geoip2};
+    use std::collections::HashMap;
+    let directory = std::env::var("GENERATION_MMDB_DIRECTORY").unwrap();
+    let reader =
+        Reader::open_readfile(std::path::Path::new(&directory).join("GeoLite2-ASN.mmdb")).unwrap();
+    let before = resident_kib();
+    let cpu = CpuMark::process();
+    let mut expected = HashMap::<u32, Vec<ipnet::IpNet>>::new();
+    for record in reader
+        .networks(WithinOptions::default().skip_empty_values())
+        .unwrap()
+    {
+        let record = record.unwrap();
+        if let Some(asn) = record
+            .decode::<geoip2::Asn>()
+            .unwrap()
+            .and_then(|a| a.autonomous_system_number)
+        {
+            expected
+                .entry(asn)
+                .or_default()
+                .push(record.network().unwrap().to_string().parse().unwrap());
+        }
+    }
+    for networks in expected.values_mut() {
+        *networks = ipnet::IpNet::aggregate(networks);
+    }
+    let original = cpu.report();
+    let original_memory = before.zip(resident_kib()).map(|(a, b)| b.saturating_sub(a));
+    let data = MaxMindState::from_directory(&directory);
+    let before = resident_kib();
+    let cpu = CpuMark::process();
+    data.generation_asn_networks(&[15169], &[]).unwrap();
+    let optimized = cpu.report();
+    let optimized_memory = before.zip(resident_kib()).map(|(a, b)| b.saturating_sub(a));
+    for (&asn, networks) in &expected {
+        assert_eq!(
+            &data.generation_asn_networks(&[asn], &[]).unwrap(),
+            networks,
+            "ASN {asn}"
+        );
+    }
+    assert!(
+        data.generation_asn_networks(&[u32::MAX], &[])
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        data.generation_asn_networks(&[15169], &[15169])
+            .unwrap()
+            .is_empty()
+    );
+    println!(
+        "generation_benchmark {}",
+        serde_json::json!({"phase":"asn_index_equivalence", "asns":expected.len(), "original":original, "optimized":optimized, "original_resident_delta_kib":original_memory,"optimized_resident_delta_kib":optimized_memory,"memory_limitation":"sequential same-process RSS deltas include allocator reuse; not peak or retained index size"})
     );
 }

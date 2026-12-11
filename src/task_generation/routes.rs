@@ -103,6 +103,7 @@ async fn bind(
     )
 }
 async fn preview(
+    req: HttpRequest,
     user: UserBaseI,
     config: web::Data<RuntimeConfig<AutomaticTargetConfig>>,
     data: web::Data<super::GenerationData>,
@@ -111,14 +112,18 @@ async fn preview(
     if let Err(e) = service::admin(&user) {
         return respond::<()>(Err(e));
     }
-    respond(
-        service::preview(
-            input.into_inner(),
-            config.get().await.value,
-            data.get().await,
-        )
-        .await,
+    let started = std::time::Instant::now();
+    let result = service::preview(
+        input.into_inner(),
+        config.get().await.value,
+        data.get().await,
     )
+    .await;
+    tracing::info!(event = "GenerationPreviewCompleted",
+        request_id = %crate::logs::write::request_id(&req),
+        elapsed_ms = started.elapsed().as_secs_f64() * 1000.0,
+        success = result.is_ok());
+    respond(result)
 }
 pub fn configure(cfg: &mut web::ServiceConfig) {
     cfg.service(

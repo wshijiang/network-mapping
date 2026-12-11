@@ -44,6 +44,7 @@ pub struct MaxMindState {
     // Shared by previews and workers for this immutable database snapshot.
     pub(crate) generation_catalogues:
         std::sync::Mutex<crate::task_generation::resources::CatalogueCache>,
+    pub(crate) generation_catalogue_ready: tokio::sync::Notify,
     generation_asns: OnceLock<Result<HashMap<u32, Vec<ipnet::IpNet>>, String>>,
 }
 
@@ -71,31 +72,44 @@ impl MaxMindState {
         excluded: &[u32],
     ) -> Result<Vec<ipnet::IpNet>, String> {
         let index = self.generation_asns.get_or_init(|| {
+            let started = std::time::Instant::now();
             let reader = self.asn.as_ref().ok_or("缺少 ASN 数据库")?;
             let records = reader
                 .networks(WithinOptions::default().skip_empty_values())
                 .map_err(|_| "ASN 数据库遍历失败")?;
             let mut index = HashMap::<u32, Vec<ipnet::IpNet>>::new();
+            // Many networks share a data record. Decode each record only once;
+            // this temporary map is dropped after building the snapshot index.
+            let mut decoded = HashMap::new();
+            let mut record_count = 0usize;
             for record in records {
                 let record = record.map_err(|_| "ASN 数据库遍历失败")?;
-                let Some(asn) = record
-                    .decode::<geoip2::Asn>()
-                    .map_err(|_| "ASN 数据解码失败")?
-                    .and_then(|a| a.autonomous_system_number)
-                else {
-                    continue;
+                record_count += 1;
+                let asn = match decoded.entry(record.offset()) {
+                    std::collections::hash_map::Entry::Occupied(entry) => *entry.get(),
+                    std::collections::hash_map::Entry::Vacant(entry) => {
+                        let asn = record
+                            .decode_path::<u32>(&maxminddb::path!["autonomous_system_number"])
+                            .map_err(|_| "ASN 数据解码失败")?;
+                        *entry.insert(asn)
+                    }
                 };
-                let net = record
-                    .network()
-                    .map_err(|_| "ASN 数据库网段无效")?
-                    .to_string()
-                    .parse()
+                let Some(asn) = asn else { continue };
+                let network = record.network().map_err(|_| "ASN 数据库网段无效")?;
+                let net = ipnet::IpNet::new(network.ip(), network.prefix())
                     .map_err(|_| "ASN 数据库网段无效")?;
                 index.entry(asn).or_default().push(net);
             }
             for networks in index.values_mut() {
                 *networks = ipnet::IpNet::aggregate(networks);
             }
+            tracing::info!(
+                event = "GenerationAsnIndexBuilt",
+                elapsed_ms = started.elapsed().as_secs_f64() * 1000.0,
+                networks = record_count,
+                decoded_records = decoded.len(),
+                asns = index.len()
+            );
             Ok(index)
         });
         let index = index.as_ref().map_err(Clone::clone)?;
@@ -160,11 +174,8 @@ impl MaxMindState {
         let mut intel = GenerationIntel::default();
         let mut boundary = |reader: &Reader<Vec<u8>>| -> Result<(), String> {
             let result = reader.lookup(ip).map_err(|_| "目标归属数据库查询失败")?;
-            let net: ipnet::IpNet = result
-                .network()
-                .map_err(|_| "目标归属数据库网段无效")?
-                .to_string()
-                .parse()
+            let network = result.network().map_err(|_| "目标归属数据库网段无效")?;
+            let net = ipnet::IpNet::new(network.ip(), network.prefix())
                 .map_err(|_| "目标归属数据库网段无效")?;
             // An IPv6-only database can return ::/0 for an IPv4 miss.
             if net.addr().is_ipv4() == ip.is_ipv4() {
@@ -230,6 +241,7 @@ impl MaxMindState {
             asn: open_database(directory.join(ASN_DB)),
             generation_catalogues: std::sync::Mutex::new(Default::default()),
             generation_asns: OnceLock::new(),
+            generation_catalogue_ready: tokio::sync::Notify::new(),
         }
     }
 

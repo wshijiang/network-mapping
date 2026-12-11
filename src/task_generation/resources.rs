@@ -165,7 +165,7 @@ where
                 return;
             }
         };
-        tracing::debug!(
+        tracing::info!(
             event = "GenerationCompileCompleted",
             queue_ms = queue_time.as_secs_f64() * 1000.0,
             blocking_queue_ms = blocking_queue.as_secs_f64() * 1000.0,
@@ -200,30 +200,52 @@ pub(super) async fn compile(
     {
         return Ok(catalogue);
     }
-    bounded(
+    let building = maxmind.clone();
+    let build_key = key.clone();
+    let work = bounded(
         COMPILE_GATE
             .get_or_init(|| Arc::new(Semaphore::new(1)))
             .clone(),
         move || {
             // A preceding queued request may have already compiled this key.
-            if let Some(catalogue) = maxmind
+            if let Some(catalogue) = building
                 .generation_catalogues
                 .lock()
                 .map_err(|_| "目标目录缓存不可用")?
-                .get(&key)
+                .get(&build_key)
             {
                 return Ok(catalogue);
             }
-            let catalogue = Arc::new(super::selector::compile(&policy, &global, &maxmind)?);
-            maxmind
+            let catalogue = Arc::new(super::selector::compile(&policy, &global, &building)?);
+            building
                 .generation_catalogues
                 .lock()
                 .map_err(|_| "目标目录缓存不可用")?
-                .insert(key, catalogue.clone());
+                .insert(build_key, catalogue.clone());
+            building.generation_catalogue_ready.notify_waiters();
             Ok(catalogue)
         },
-    )
-    .await?
+    );
+    tokio::pin!(work);
+    loop {
+        // Subscribe before checking the cache. A matching builder can publish
+        // while we wait for the gate, and its result must not wait for cooling.
+        let ready = maxmind.generation_catalogue_ready.notified();
+        if let Some(catalogue) = maxmind
+            .generation_catalogues
+            .lock()
+            .map_err(|_| "目标目录缓存不可用")?
+            .get(&key)
+        {
+            return Ok(catalogue);
+        }
+        tokio::select! {
+            result = &mut work => return result?,
+            _ = ready => {},
+        }
+        // Keep the same gate acquisition future across unrelated publications,
+        // retaining FIFO admission for a genuinely different compilation.
+    }
 }
 
 #[cfg(test)]
@@ -321,6 +343,51 @@ mod tests {
         let empty = compile(policy, revoked, data).await.unwrap();
         assert_eq!(empty.task_count, 0);
         assert!(!Arc::ptr_eq(&first, &empty));
+    }
+
+    #[tokio::test]
+    async fn queued_cache_miss_receives_published_result_without_releasing_gate() {
+        use std::{future::Future, task::Poll};
+        let data = web::Data::new(MaxMindState::from_directory("/tmp/nm-missing-mmdb"));
+        let policy = Policy {
+            cidrs: vec!["192.0.2.0/24".into()],
+            ..Default::default()
+        };
+        let global = AutomaticTargetConfig::default();
+        let key = cache_key(
+            &policy,
+            &global,
+            &data.generation_versions(&policy).unwrap(),
+        );
+        let gate = COMPILE_GATE.get_or_init(|| Arc::new(Semaphore::new(1)));
+        let permit = gate.acquire().await.unwrap();
+        let waiting = compile(policy.clone(), global, data.clone());
+        tokio::pin!(waiting);
+        std::future::poll_fn(|cx| {
+            assert!(waiting.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+        // An unrelated publication cannot cause an empty or incorrect result.
+        data.generation_catalogue_ready.notify_waiters();
+        std::future::poll_fn(|cx| {
+            assert!(waiting.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+        let expected = Arc::new(Catalogue::build(vec![], &policy, json!({})).unwrap());
+        data.generation_catalogues
+            .lock()
+            .unwrap()
+            .insert(key, expected.clone());
+        data.generation_catalogue_ready.notify_waiters();
+        let actual = tokio::time::timeout(std::time::Duration::from_secs(1), waiting)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(Arc::ptr_eq(&actual, &expected));
+        assert_eq!(gate.available_permits(), 0);
+        drop(permit);
     }
 
     #[tokio::test]
