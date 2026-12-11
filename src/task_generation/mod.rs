@@ -73,7 +73,7 @@ impl Default for Policy {
             repeat_after_seconds: 604_800,
             failure_backoff_seconds: 300,
             change_refresh_seconds: 3600,
-            max_data_age_days: 120,
+            max_data_age_days: 240,
         }
     }
 }
